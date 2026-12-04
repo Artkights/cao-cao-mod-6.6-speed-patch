@@ -4,6 +4,7 @@
 #include "ResourceIds.h"
 
 #include <stdio.h>
+#include <algorithm>
 #include <initializer_list>
 #include <cstring>
 #include <string>
@@ -498,6 +499,21 @@ void ExerciseProfile(EngineProfileId profile, const wchar_t* exe, const wchar_t*
         !FileExists(ManifestPath(root, profile)) && Read(JoinPath(root, L"patch\\pl_06.ini")) == shared,
         "uninstall restores original bytes, metadata, and original file existence");
 
+    // Older releases of this proxy have a different file hash.  Repair must
+    // accept the same forwarding contract and refresh the recorded hash.
+    Check(CopyFileW(exe, JoinPath(root, L"Ekd5.exe").c_str(), FALSE) != FALSE,
+        "restore the fixture executable before the proxy-build compatibility check");
+    Check(Install(root, payload, error),
+        "reinstall before the proxy-build compatibility check", error);
+    const std::wstring repairProxyHash = Hash(audioPath);
+    Check(WritePrivateProfileStringW(L"Installed", L"ProxySha256",
+        L"0000000000000000000000000000000000000000000000000000000000000000",
+        ManifestPath(root, profile).c_str()) && Install(root, payload, error) &&
+        LoadManifest(root, updated, error) && updated.proxySha256 == repairProxyHash,
+        "repair accepts another build of the same proxy contract and refreshes its hash", error);
+    Check(RestorePatch(root, report, error, true),
+        "uninstall the proxy-build compatibility fixture", error);
+
     const std::wstring legacy = Fixture(L"legacy-" + suffix, exe, originalAudio);
     if (legacy.empty()) { Check(false, "create legacy fixture"); return; }
     PackagePayload legacyPayload;
@@ -533,6 +549,42 @@ void ExerciseProfile(EngineProfileId profile, const wchar_t* exe, const wchar_t*
         Hash(JoinPath(legacy, L"GearNtKe.dll")) == legacyGearHash &&
         Read(JoinPath(legacy, L"patch\\pl_06.ini")) == legacyPayload.defaultConfig,
         "legacy update and uninstall restore all three DLL hashes from immediately before the upgrade", error);
+
+    const std::wstring thirdParty = Fixture(L"third-party-" + suffix, exe, originalAudio);
+    PackagePayload thirdPartyPayload;
+    if (thirdParty.empty() || !Payload(thirdParty, thirdPartyPayload)) {
+        Check(false, "create a third-party proxy fixture");
+        return;
+    }
+    std::vector<unsigned char> thirdPartyProxy = thirdPartyPayload.proxy;
+    const std::string thirdPartyMarker = "Koeicda_org.CDAudioClose";
+    auto markerAt = std::search(thirdPartyProxy.begin(), thirdPartyProxy.end(),
+        thirdPartyMarker.begin(), thirdPartyMarker.end());
+    Check(markerAt != thirdPartyProxy.end(), "locate a proxy forwarder in the embedded payload");
+    if (markerAt == thirdPartyProxy.end()) return;
+    *markerAt = static_cast<unsigned char>('x');
+    std::wstring thirdPartyHash, thirdPartyError;
+    Check(XiaoAnInstall::Sha256Bytes(thirdPartyProxy, thirdPartyHash, thirdPartyError) &&
+        CopyFileW(originalAudio, JoinPath(thirdParty, L"Koeicda_org.dll").c_str(), TRUE) &&
+        Write(JoinPath(thirdParty, L"Koeicda.dll"), thirdPartyProxy) &&
+        Write(JoinPath(thirdParty, L"GearNtKe.dll"), thirdPartyPayload.gear) &&
+        DetectTarget(thirdParty, detail) == TargetKind::Legacy &&
+        Install(thirdParty, thirdPartyPayload, error),
+        "install over a third-party audio proxy and snapshot it", thirdPartyError);
+    const std::wstring thirdPartyGearHash = Hash(JoinPath(thirdParty, L"GearNtKe.dll"));
+    Manifest thirdPartyManifest;
+    Check(LoadManifest(thirdParty, thirdPartyManifest, error) &&
+        thirdPartyManifest.mode == InstallMode::LegacySnapshot &&
+        thirdPartyManifest.files[0].existed && thirdPartyManifest.files[0].sha256 == thirdPartyHash &&
+        thirdPartyManifest.files[1].existed && thirdPartyManifest.files[1].sha256 == originalHash &&
+        thirdPartyManifest.originalCopySha256 == originalHash &&
+        Hash(JoinPath(thirdParty, L"Koeicda.dll")) != thirdPartyHash,
+        "record the third-party proxy for uninstall while forwarding through the original audio DLL", error);
+    Check(RestorePatch(thirdParty, report, error, true) &&
+        Hash(JoinPath(thirdParty, L"Koeicda.dll")) == thirdPartyHash &&
+        Hash(JoinPath(thirdParty, L"Koeicda_org.dll")) == originalHash &&
+        Hash(JoinPath(thirdParty, L"GearNtKe.dll")) == thirdPartyGearHash,
+        "uninstall restores the third-party proxy and original audio DLL", error);
 
     const std::wstring historicalLegacy = Fixture(L"historical-legacy-" + suffix, exe, originalAudio);
     PackagePayload historicalLegacyPayload;

@@ -1,4 +1,5 @@
 #include "EngineLayout.h"
+#include "Features.h"
 #include "PeImage.h"
 #include <stdio.h>
 #include <vector>
@@ -148,10 +149,21 @@ int wmain(int argc, wchar_t** argv) {
             (!is64 && !is65 && layout.nativeSuper == 0x4250E6 && layout.nativeSuperState == 0x500ADB &&
             layout.waitWrapper == 0x42C4E5 && !layout.stageUsesThis && layout.dialog3Applicable),
             "identify independent profile, native owner and timer ABI");
-        Check(layout.sites[SiteExtraDelay] == 0x415B40 && layout.sites[SiteWaitBranch] == 0x42C4EF &&
-            layout.sites[SiteDialogDisplay] == 0x42C812 && layout.sites[SiteExtendedDisplay] == 0x455CE5 &&
-            (is64 || is65 ? layout.sites[SiteDialog3] == 0 : layout.sites[SiteDialog3] == 0x42DB2C),
-            "resolve every acceleration site implemented by this engine profile");
+        const bool siteOkay = is64
+            ? layout.sites[SiteExtraDelay] == 0 && layout.sites[SiteWaitBranch] == 0 &&
+                layout.sites[SiteDialogDisplay] == 0 && layout.sites[SiteExtendedDisplay] == 0 &&
+                layout.sites[SiteDialog3] == 0 && layout.sites[SitePreviewTick] == 0
+            : layout.sites[SiteExtraDelay] == 0x415B40 && layout.sites[SiteWaitBranch] == 0x42C4EF &&
+                layout.sites[SiteDialogDisplay] == 0x42C812 &&
+                layout.sites[SiteExtendedDisplay] == 0x455CE5 &&
+                (is65 ? layout.sites[SiteDialog3] == 0 : layout.sites[SiteDialog3] == 0x42DB2C);
+        Check(siteOkay, "resolve every acceleration site implemented by this engine profile");
+        {
+            const EngineSitePlan& preview = layout.plan.sites[SitePreviewTick];
+            Check(layout.sites[SitePreviewTick] == 0 && !(layout.capabilities & CapabilityPreviewTick) &&
+                !preview.present && !preview.required,
+                "range-preview tick is not part of the upstream patch set");
+        }
         if (is65) {
             DWORD dialog3, next;
             memcpy(&dialog3, image.data() + 0x10C18, 4);
@@ -161,7 +173,7 @@ int wmain(int argc, wchar_t** argv) {
         }
         const unsigned requiredCapabilities = CapabilitySuperDialog|CapabilitySuperMapText|
             CapabilitySuperDelay|CapabilitySuperR|CapabilitySuperS|CapabilityPhase|CapabilityInput|
-            CapabilityExtraDelay|CapabilityDialogDisplay|CapabilityExtendedDisplay|
+            (is64 ? 0u : (CapabilityExtraDelay|CapabilityDialogDisplay|CapabilityExtendedDisplay))|
             (is64 ? 0u : CapabilityNativeSuper) |
             (is64 || is65 ? 0u : CapabilityDialog3);
         wprintf(L"capabilities=%08X expected=%08X callers=%u nativeCall=%08X\n", layout.capabilities, requiredCapabilities, static_cast<unsigned>(layout.waitCallerCount), static_cast<unsigned>(layout.nativeSuperCall));
@@ -169,11 +181,54 @@ int wmain(int argc, wchar_t** argv) {
         Check(complete, "all acceleration capabilities implemented by this profile pass semantic checks");
         // Never index a missing site after a failed resolver assertion.
         if (!complete) continue;
-        bool safeCallers = is64 ? layout.waitCallerCount > 0 :
-            layout.waitCallerCount == (is65 ? 16u : 17u);
+        bool safeCallers = is64 ? (layout.waitCallerCount >= 92 && layout.genericWaitCallers >= 81) :
+            (layout.waitCallerCount == (is65 ? 16u : 17u) && layout.genericWaitCallers == 0);
+        if (is64) {
+            bool hasDelayWrapperWait = false;
+            bool hasMovementWait = false;
+            for (size_t i = 0; i < layout.waitCallerCount; ++i) {
+                hasDelayWrapperWait = hasDelayWrapperWait || layout.waitCallers[i] == 0x42C53C;
+                if (layout.waitCallers[i] == 0x4425C7)
+                    hasMovementWait = layout.waitKinds[i] == static_cast<unsigned char>(AnimationKind::Movement);
+            }
+            safeCallers = safeCallers && hasDelayWrapperWait && hasMovementWait;
+        }
         for (size_t i = 0; i < layout.waitCallerCount; ++i)
             safeCallers = safeCallers && layout.waitCallers[i] != layout.sites[SiteRWait] + 5;
         Check(safeCallers, "profile-specific S wait whitelist excludes the separately controlled R wait");
+        if (is64) {
+            // Byte-for-byte parity with the upstream (Puluomiyuhun) 6.4
+            // super_speed table: dialog/map text/delay return immediately, the
+            // R call is NOPed, and the shared wait call is rewritten as an
+            // eight-byte block (seven NOPs plus a short jump that reuses the
+            // displacement byte at 0x42C4F0).
+            const EngineSitePlan& dialog = layout.plan.sites[SiteDialog];
+            const EngineSitePlan& map = layout.plan.sites[SiteMapText];
+            const EngineSitePlan& delay = layout.plan.sites[SiteDelay];
+            const EngineSitePlan& rwait = layout.plan.sites[SiteRWait];
+            const EngineSitePlan& wait = layout.plan.sites[SiteWaitCall];
+            const EngineSitePlan& branch = layout.plan.sites[SiteWaitBranch];
+            const BYTE waitOriginal[8] = {0xE8,0x46,0x66,0xFF,0xFF,0x85,0xC0,0x75};
+            const BYTE waitEnabled[8] = {0x90,0x90,0x90,0x90,0x90,0x90,0x90,0xEB};
+            bool upstreamSites =
+                dialog.legacyAddress == 0x42D5B0 && map.legacyAddress == 0x4327EF &&
+                delay.legacyAddress == 0x40A985 && rwait.legacyAddress == 0x429965 &&
+                dialog.original[0] == 0x55 && dialog.original[1] == 0x8B && dialog.original[2] == 0xEC &&
+                dialog.enabled[0] == 0xC2 && dialog.enabled[1] == 0x0C && dialog.enabled[2] == 0x00 &&
+                map.original[0] == 0x55 && map.original[1] == 0x8B && map.original[2] == 0xEC &&
+                map.enabled[0] == 0xC2 && map.enabled[1] == 0x10 && map.enabled[2] == 0x00 &&
+                delay.original[0] == 0x55 && delay.original[1] == 0x8B && delay.original[2] == 0xEC &&
+                delay.enabled[0] == 0xC2 && delay.enabled[1] == 0x04 && delay.enabled[2] == 0x00 &&
+                rwait.original[0] == 0xE8 && rwait.original[1] == 0x76 && rwait.original[2] == 0x2B &&
+                rwait.original[3] == 0x00 && rwait.original[4] == 0x00 &&
+                rwait.enabled[0] == 0x90 && rwait.enabled[1] == 0x90 && rwait.enabled[2] == 0x90 &&
+                rwait.enabled[3] == 0x90 && rwait.enabled[4] == 0x90 &&
+                wait.legacyAddress == 0x42C4E8 && wait.length == 8 &&
+                memcmp(wait.original, waitOriginal, sizeof(waitOriginal)) == 0 &&
+                memcmp(wait.enabled, waitEnabled, sizeof(waitEnabled)) == 0 &&
+                branch.legacyAddress == 0 && branch.length == 0 && !branch.present;
+            Check(upstreamSites, "6.4 fixed sites match the upstream super_speed original and enabled bytes");
+        }
         const auto original = image;
         ExerciseRuntimeView(original, base, layout);
         ExerciseVersionFallback(original, base, layout.profile);
@@ -185,6 +240,9 @@ int wmain(int argc, wchar_t** argv) {
             Settings ownedSettings;
             ownedSettings.superEnabled = true;
             bool allRestored = true;
+            const BYTE waitOriginal[8] = {0xE8,0x46,0x66,0xFF,0xFF,0x85,0xC0,0x75};
+            const BYTE waitEnabled[8] = {0x90,0x90,0x90,0x90,0x90,0x90,0x90,0xEB};
+            const size_t waitOffset = layout.sites[SiteWaitCall] - 0x400000;
             for (unsigned mask = 0; mask < 32; ++mask) {
                 for (unsigned flag = 0; flag < 5; ++flag)
                     ownedSettings.superFlags[flag] = (mask & (1u << flag)) != 0;
@@ -192,15 +250,39 @@ int wmain(int argc, wchar_t** argv) {
                 if (mask & 1u) {
                     allRestored = allRestored &&
                         memcmp(image.data() + layout.sites[SiteDialog] - 0x400000,
-                            layout.siteEnabled[SiteDialog], 4) == 0 &&
-                        memcmp(image.data() + layout.sites[SiteDialogDisplay] - 0x400000,
-                            layout.siteEnabled[SiteDialogDisplay], 2) == 0;
+                            layout.siteEnabled[SiteDialog], 4) == 0;
                 }
+                // The shared wait call holds the eight-byte NOP block while S is
+                // selected and the native bytes otherwise; the short-jump
+                // displacement behind it is never rewritten.
+                allRestored = allRestored &&
+                    memcmp(image.data() + waitOffset, (mask & 16u) ? waitEnabled : waitOriginal, 8) == 0 &&
+                    image[waitOffset + 8] == 0x07;
                 allRestored = applied && !EngineError()[0] && allRestored;
                 RestoreEngine();
                 allRestored = image == original && allRestored;
             }
             Check(allRestored, "6.4 all 32 super combinations use profile bytes and restore exactly");
+            bool repeatRestored = true;
+            for (int round = 0; round < 50; ++round) {
+                Settings repeatSettings;
+                repeatSettings.superEnabled = true;
+                repeatSettings.superFlags[0] = (round % 2) == 0;
+                repeatSettings.superFlags[4] = (round % 2) != 0;
+                repeatRestored = ApplyEngineState(repeatSettings) && repeatRestored;
+                RestoreEngine();
+                repeatRestored = image == original && !EngineError()[0] && repeatRestored;
+                repeatSettings = Settings();
+                repeatSettings.phaseEnabled = true;
+                repeatSettings.phase[0] = 50 + round % 3;
+                repeatSettings.phase[1] = 51 + round % 3;
+                repeatSettings.phase[2] = 52 + round % 3;
+                repeatRestored = ApplyEngineState(repeatSettings) && repeatRestored;
+                RestoreEngine();
+                repeatRestored = image == original && !EngineError()[0] && repeatRestored;
+            }
+            Check(repeatRestored,
+                "6.4 repeated super and phase switching restores every image byte each round");
             ownedSettings = Settings();
             ownedSettings.phaseEnabled = true;
             ownedSettings.phase[0] = 60;
@@ -208,21 +290,26 @@ int wmain(int argc, wchar_t** argv) {
             ownedSettings.phase[2] = 62;
             int value = -1, counter = -1;
             const bool ownedApplied = ApplyEngineState(ownedSettings);
+            const BYTE phaseCall[5] = {0xE8,0xEE,0x8B,0x04,0x00};
             Check(ownedApplied && !EngineError()[0] &&
-                EngineTestOwnedPhaseState(1, value, counter) && value == 61 && counter == 0 &&
-                memcmp(image.data() + layout.sites[SiteWaitCall] - 0x400000,
-                    original.data() + layout.sites[SiteWaitCall] - 0x400000, 5) != 0,
-                "6.4 phase acceleration installs a bridge and keeps parameters in the proxy");
+                EngineTestOwnedPhaseState(1, value, counter) && value == 61 &&
+                memcmp(image.data() + waitOffset, phaseCall, sizeof(phaseCall)) == 0 &&
+                image[waitOffset + 5] == waitOriginal[5] &&
+                image[0x4750DB - 0x400000] == 0x55 &&
+                image[0x475200 - 0x400000] == 60 && image[0x475204 - 0x400000] == 61 &&
+                image[0x475208 - 0x400000] == 62,
+                "6.4 phase acceleration redirects the wait call and injects the upstream pacing code");
             ownedSettings.phaseFlags[1] = false;
-            Check(ApplyEngineState(ownedSettings) && EngineTestOwnedPhaseState(1, value, counter) &&
-                value == 50, "6.4 excluded phase retains the established fixed-50 behavior");
+            Check(ApplyEngineState(ownedSettings) &&
+                image[0x475200 - 0x400000] == 60 && image[0x475204 - 0x400000] == 80 &&
+                image[0x475208 - 0x400000] == 62,
+                "6.4 excluded phase writes the fixed 80 pacing value");
             RestoreEngine();
             Check(image == original && !EngineTestOwnedPhaseState(1, value, counter),
-                "6.4 phase uninstall restores every byte and clears proxy parameters");
+                "6.4 phase uninstall restores every byte including the injected code");
             EngineTestFailWrite(0);
-            Check(!ApplyEngineState(ownedSettings) && image == original &&
-                !EngineTestOwnedPhaseState(1, value, counter),
-                "6.4 phase bridge write failure keeps original bytes and inactive proxy state");
+            Check(!ApplyEngineState(ownedSettings) && image == original,
+                "6.4 acceleration write failure rolls the legacy ranges back too");
             EngineTestFailWrite(-1);
             ownedSettings = Settings();
             ownedSettings.superEnabled = true;
@@ -304,13 +391,29 @@ int wmain(int argc, wchar_t** argv) {
         settings.superEnabled = true;
         for (bool& flag : settings.superFlags) flag = false;
         settings.superFlags[4] = true;
+        // 6.4/6.5 rewrite the wait call in place (eight bytes, branch folded);
+        // 6.6 keeps the five-byte bridge and the native completion branch.
+        const bool stackedWait = layout.profile != EngineProfileId::Ccz66;
+        if (layout.profile == EngineProfileId::Ccz65) {
+            Check(layout.siteLength[SiteWaitCall] == 7 &&
+                layout.siteEnabled[SiteWaitCall][0] == 0x90 &&
+                layout.siteEnabled[SiteWaitCall][6] == 0x90 &&
+                layout.siteEnabled[SiteWaitBranch][0] == 0xEB,
+                "6.5 splits the eight-byte wait block into seven NOPs plus EB 07");
+        }
         Check(ApplyEngineState(settings) &&
-            image[layout.sites[SiteWaitCall] - 0x400000] == 0xE8 &&
-            image[layout.sites[SiteWaitBranch] - 0x400000] == 0x75 &&
+            image[layout.sites[SiteWaitCall] - 0x400000] == (stackedWait ? 0x90 : 0xE8) &&
+            image[layout.sites[SiteWaitBranch] - 0x400000] == (stackedWait ? 0xEB : 0x75) &&
             image[layout.sites[SiteExtendedDisplay] - 0x400000] == 0xEB &&
             image[layout.sites[SiteExtendedDisplay] - 0x400000 + 1] ==
                 layout.siteEnabled[SiteExtendedDisplay][1],
             "S switch keeps the native completion branch and accelerates extended display");
+        if (stackedWait) {
+            // Re-applying the same settings without a restore must not be seen
+            // as an external conflict on the shared branch byte.
+            Check(ApplyEngineState(settings) && !EngineError()[0],
+                "repeated S apply does not report a branch conflict");
+        }
         RestoreEngine();
         settings = Settings();
         settings.superEnabled = true;
@@ -402,12 +505,11 @@ int wmain(int argc, wchar_t** argv) {
         image = original;
 
         std::vector<size_t> nativeIndices;
-        const size_t lengths[EngineSiteCount] = {4,4,3,5,5,1,4,2,2,2,2};
         for (size_t site = 0; site < EngineSiteCount; ++site) {
             if (!(layout.nativeSiteMask & (1u << site))) continue;
             nativeIndices.push_back(site);
             memcpy(image.data() + layout.sites[site] - 0x400000,
-                layout.siteEnabled[site], lengths[site]);
+                layout.siteEnabled[site], layout.siteLength[site]);
         }
         image[layout.nativeSuperState - 0x400000] = 1;
         gGameBase = reinterpret_cast<uintptr_t>(image.data());

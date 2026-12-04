@@ -1,4 +1,4 @@
-#pragma once
+﻿#pragma once
 #include "Patch.h"
 #include "EngineProfile.h"
 
@@ -15,6 +15,7 @@ enum EngineSiteIndex : size_t {
     SiteWaitBranch,
     SiteDialogDisplay,
     SiteExtendedDisplay,
+    SitePreviewTick,
     EngineSiteCount
 };
 
@@ -80,9 +81,15 @@ struct EngineLayout {
     // Each profile owns its instruction templates and native toggle membership.
     BYTE siteOriginal[EngineSiteCount][8] = {};
     BYTE siteEnabled[EngineSiteCount][8] = {};
+    // Single source of truth for site lengths.  6.4 folds the wait branch into
+    // the eight-byte wait call, every other profile keeps five bytes.
+    size_t siteLength[EngineSiteCount] = {4, 4, 3, 5, 5, 1, 4, 2, 2, 2, 2, 2};
     unsigned nativeSiteMask = 0;
     uintptr_t waitWrapper = 0;
     uintptr_t timerContext = 0;
+    // Live target of the wrapper's inner CALL; the in-place 6.4/6.5 block does
+    // not depend on it, but the native fallback must follow whatever it points at.
+    uintptr_t waitCallTarget = 0;
     bool conditionScriptExtension = false;
     uintptr_t scriptDelayHandler = 0;
     uintptr_t scriptDelayCall = 0;
@@ -167,6 +174,7 @@ struct EngineLayout {
     uintptr_t waitCallers[128] = {};
     unsigned char waitKinds[128] = {};
     size_t waitCallerCount = 0;
+    size_t genericWaitCallers = 0;
     unsigned uniqueSignatureAttempts = 0;
     unsigned missingSignatureAttempts = 0;
     unsigned ambiguousSignatureAttempts = 0;
@@ -187,7 +195,10 @@ enum EngineCapability : unsigned {
     CapabilityExtraDelay = 1u << 8,
     CapabilityDialogDisplay = 1u << 9,
     CapabilityExtendedDisplay = 1u << 10,
-    CapabilityNativeSuper = 1u << 11
+    CapabilityNativeSuper = 1u << 11,
+    // 6.4 only: the range preview waits four ticks per frame at 0x4416C6.
+    // Optional site; 6.5/6.6 do not expose it.
+    CapabilityPreviewTick = 1u << 12
 };
 
 bool ResolveEngineLayout(const BYTE* image, EngineLayout& layout, uintptr_t virtualBase = 0,

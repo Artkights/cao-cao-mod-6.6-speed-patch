@@ -138,7 +138,7 @@ bool UpdateRuntimeValidation(const std::wstring& root, EngineProfileId profile,
 bool UpdateRuntimeStatus(const std::wstring& root, EngineProfileId profile,
     const RuntimeStatus& status, std::wstring& error);
 bool ValidateUninstall(const std::wstring& root, Manifest& manifest, std::wstring& error,
-                       bool requireInstalledProxy = true);
+                       bool requireInstalledProxy = true, bool requireBackups = true);
 bool InstallPatch(const std::wstring& root, const PackagePayload& payload,
                   TargetKind requestedKind, std::wstring& report, std::wstring& error,
                   unsigned featureMask = FeatureAll,

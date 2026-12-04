@@ -1,5 +1,6 @@
 #include "EngineLayout.h"
 #include "PeImage.h"
+#include "Features.h"
 #include "RPresentation.h"
 #include "SPresentation.h"
 #include <initializer_list>
@@ -317,6 +318,44 @@ bool MatchWaitCaller(const Image& image, uintptr_t returned, const char* signatu
         Match(image.At(returned - 21), pattern, kContextSize);
 }
 
+constexpr uintptr_t kCcz64WaitPrepare = 0x42C45F;
+constexpr uintptr_t kCcz64TimedDelayWrapper = 0x42C522;
+constexpr uintptr_t kCcz64TimedDelayPrepare = 0x42C4CB;
+
+bool MatchCcz64TimedPresentation(const Image& image, uintptr_t returned,
+    uintptr_t timerContext, uintptr_t waitWrapper) {
+    if (!timerContext || !waitWrapper || returned < kOrigin + 21 ||
+        !image.Executable(returned - 21, 21)) return false;
+    if (returned >= waitWrapper && returned < waitWrapper + 0x20) return false;
+    const BYTE* context = image.At(returned - 21);
+    BYTE timerToken[5] = {0xB9,
+        static_cast<BYTE>(timerContext), static_cast<BYTE>(timerContext >> 8),
+        static_cast<BYTE>(timerContext >> 16), static_cast<BYTE>(timerContext >> 24)};
+    bool hasTimer = false;
+    for (size_t i = 0; i + sizeof(timerToken) <= 21; ++i)
+        if (memcmp(context + i, timerToken, sizeof(timerToken)) == 0) hasTimer = true;
+    if (!hasTimer) return false;
+    bool hasPrepare = false;
+    for (size_t i = 0; i + 5 <= 21; ++i) {
+        if (context[i] != 0xE8) continue;
+        int32_t displacement = 0;
+        memcpy(&displacement, context + i + 1, sizeof(displacement));
+        const uintptr_t call = returned - 21 + i;
+        if (call + 5 + displacement == kCcz64WaitPrepare) hasPrepare = true;
+    }
+    return hasPrepare;
+}
+
+uintptr_t Ccz64TimedDelayWaitReturn(const Image& image, uintptr_t waitWrapper) {
+    if (!waitWrapper || !image.Matches(kCcz64TimedDelayWrapper, {
+        0x55,0x8B,0xEC,0x83,0x7D,0x08,0x00,0x74,-1,
+        0x8B,0x45,0x08,0x50,0xE8,-1,-1,-1,-1,
+        0x83,0xC4,0x04,0xE8,-1,-1,-1,-1,0x5D,0xC2,0x04,0x00})) return 0;
+    if (image.Call(kCcz64TimedDelayWrapper + 13) != kCcz64TimedDelayPrepare) return 0;
+    if (image.Call(kCcz64TimedDelayWrapper + 21) != waitWrapper) return 0;
+    return kCcz64TimedDelayWrapper + 26;
+}
+
 void ResolveWaitCallers(const Image& image, EngineLayout& layout) {
     layout.waitCallerCount = 0;
     // Filter every real call to the resolved wait wrapper before collecting
@@ -357,6 +396,20 @@ void ResolveWaitCallers(const Image& image, EngineLayout& layout) {
                 kind = signature.kind;
             }
             if (ambiguous) ++layout.ambiguousWaitCallers;
+            if (kind < 0 && !ambiguous && layout.profile == EngineProfileId::Ccz64) {
+                if (MatchCcz64TimedPresentation(image, at + 5, layout.timerContext,
+                    layout.waitWrapper)) {
+                    kind = 0xFF;
+                    ++layout.genericWaitCallers;
+                } else {
+                    const uintptr_t delayReturn =
+                        Ccz64TimedDelayWaitReturn(image, layout.waitWrapper);
+                    if (delayReturn && at + 5 == delayReturn) {
+                        kind = 0xFF;
+                        ++layout.genericWaitCallers;
+                    }
+                }
+            }
             if (kind < 0 || ambiguous) {
                 advance();
                 continue;
@@ -650,9 +703,11 @@ static bool Resolve64(const BYTE* bytes, EngineLayout& output, uintptr_t virtual
     // executable sections instead of relying on fixed return addresses so a
     // relocated caller remains discoverable after its original bytes move.
     ResolveWaitCallers(image, layout);
+    // Only the six upstream acceleration writes are advertised; the 6.5/6.6
+    // dialog display, extra delay and range-preview hooks are not part of the
+    // upstream 6.4 patch.
     layout.capabilities = CapabilitySuperDialog | CapabilitySuperMapText | CapabilitySuperDelay |
-        CapabilitySuperR | CapabilitySuperS | CapabilityPhase | CapabilityInput |
-        CapabilityExtraDelay | CapabilityDialogDisplay | CapabilityExtendedDisplay;
+        CapabilitySuperR | CapabilitySuperS | CapabilityPhase | CapabilityInput;
     layout.uniqueSignatureAttempts = image.uniqueSignatures;
     layout.missingSignatureAttempts = image.missingSignatures;
     layout.ambiguousSignatureAttempts = image.ambiguousSignatures;
@@ -733,6 +788,7 @@ static bool Resolve65(const BYTE* bytes, EngineLayout& output, uintptr_t virtual
         if (!layout.sites[SiteWaitBranch]) layout.sites[SiteWaitBranch] = wait + 15;
         if (layout.sites[SiteWaitBranch] != wait + 15) return false;
         layout.nativeStage = image.Call(wait + 8);
+        layout.waitCallTarget = image.Call(wait + 8);
         layout.pump = image.Call(wait + 17);
         ResolveWaitCallers(image, layout);
     }
@@ -753,12 +809,15 @@ static bool Resolve65(const BYTE* bytes, EngineLayout& output, uintptr_t virtual
             layout.sleep = image.Call(pacing + 1);
             layout.deadline = image.Call(pacing + 15);
             if (layout.speed && layout.phase && layout.phaseTable && layout.phaseCounter &&
-                layout.sleep && layout.deadline && layout.phaseTable + 3 == layout.phaseCounter &&
+                layout.phaseCounter > layout.phaseTable && layout.phaseCounter <= layout.phaseTable + 8 &&
                 layout.nativeStage && layout.timerContext &&
                 image.Matches(layout.deadline, {0x55,0x8B,0xEC,0x51,0xE8,-1,-1,-1,-1,
                     0x8B,0x4D,0xFC,0x3B,0x01})) {
                 layout.capabilities |= CapabilityPhase;
-                if (layout.pump && layout.waitCallerCount) layout.capabilities |= CapabilitySuperS;
+                // 6.5 keeps the bridge only as a fallback: S uses an in-place block, so a
+                // single missing caller must not drop the capability.
+                if (layout.pump && (layout.waitCallerCount || layout.profile == EngineProfileId::Ccz65))
+                    layout.capabilities |= CapabilitySuperS;
             }
         }
     }
@@ -857,6 +916,19 @@ void ResolveAnimationPresentation(const BYTE* bytes, EngineLayout& layout, uintp
     };
     const bool is66 = layout.profile == EngineProfileId::Ccz66;
     const bool is64 = layout.profile == EngineProfileId::Ccz64;
+    // Auxiliary 6.4 waits are whitelisted only after the enclosing function
+    // exposes the audited prologue/call/return shape. The 6.4 native patch
+    // skipped every wait unconditionally; these entries restore that coverage
+    // without hard-coding a bare return address.
+    auto appendWait = [&](uintptr_t waitReturn, unsigned char kind, bool generic) {
+        bool duplicate = false;
+        for (size_t i = 0; i < layout.waitCallerCount; ++i)
+            if (layout.waitCallers[i] == waitReturn) duplicate = true;
+        if (duplicate || layout.waitCallerCount >= ARRAYSIZE(layout.waitCallers)) return;
+        layout.waitCallers[layout.waitCallerCount] = waitReturn;
+        layout.waitKinds[layout.waitCallerCount++] = kind;
+        if (generic) ++layout.genericWaitCallers;
+    };
     const bool mapPhysical = image.Matches(0x4526E7, {0x55,0x8B,0xEC,0x51,0x8A,0x51,0x10,
         0x88,0x51,0x01,0x8B,0x49,0x0C,0x51,0x81,0xEC,0xD4,0,0,0}) &&
         image.Call(0x4526FB) == 0x403B96 && image.Call(0x452706) == unitGetter &&
@@ -883,8 +955,16 @@ void ResolveAnimationPresentation(const BYTE* bytes, EngineLayout& layout, uintp
         image.Call(is66 ? 0x44225B : (is64 ? 0x442422 : 0x44243B)) == 0x41E5DB &&
         image.Call(is66 ? 0x442327 : (is64 ? 0x44250F : 0x4424E5)) == 0x451347 &&
         image.Call(is66 ? 0x44236B : (is64 ? 0x4425BD : 0x442522)) == 0x41E5F6 &&
-        image.Matches(is66 ? 0x44238F : (is64 ? 0x442600 : 0x442546), {0xC2,0x04,0}))
+        image.Matches(is66 ? 0x44238F : (is64 ? 0x442600 : 0x442546), {0xC2,0x04,0})) {
         entry(movement, is64 ? 6 : 8, 0, 1, false);
+        // 6.4 calls the common wait directly from inside the verified
+        // movement loop, so its return address carries no timer preparation
+        // context and cannot match the shared signatures. Whitelist it from
+        // the already-validated movement shape instead of a fixed return
+        // address; 6.5/6.6 keep reaching the wait through 0x423971.
+        if (is64)
+            appendWait(movementWait + 5, static_cast<unsigned char>(AnimationKind::Movement), false);
+    }
     const uintptr_t single = is66 ? 0x4370F3 : 0x4370F6;
     const uintptr_t hit = is66 ? 0x4234B8 : 0x4234A8;
     if ((is66 ? image.Matches(single, {0x55,0x8B,0xEC,0x6A,0,0x51,0x6A,0}) :
@@ -1125,12 +1205,12 @@ void SetTemplates(EngineLayout& layout) {
     const BYTE originals[EngineSiteCount][8] = {
         {0x55,0x8B,0xEC,0xE8},{0x55,0x8B,0xEC,0x6A},{0x55,0x8B,0xEC},
         {},{},{0x10},{0x55,0x8B,0xEC,0x6A},{0xD1,0xE0},{0x75,0x07},
-        {0xE8,0x29},{0xE8,0x56}
+        {0xE8,0x29},{0xE8,0x56},{}
     };
     const BYTE enabled[EngineSiteCount][8] = {
         {0xC2,0x0C,0,0xE8},{0xC2,0x10,0,0x6A},{0xC2,0x04,0},
         {0x90,0x90,0x90,0x90,0x90},{},{0x10},{0xC2,0x04,0,0x6A},
-        {0xEB,0x06},{0xEB,0x07},{0xEB,0x1D},{0xEB,0xF5}
+        {0xEB,0x06},{0xEB,0x07},{0xEB,0x1D},{0xEB,0xF5},{}
     };
     memcpy(layout.siteOriginal, originals, sizeof(originals));
     memcpy(layout.siteEnabled, enabled, sizeof(enabled));
@@ -1142,19 +1222,50 @@ void SetTemplates(EngineLayout& layout) {
         layout.siteOriginal[SiteDialogDisplay][1] = 0x1C;
         layout.siteOriginal[SiteExtendedDisplay][1] = 0x49;
         layout.siteEnabled[SiteExtendedDisplay][1] = 0xF0;
+        // 1.7.2: the 6.5 wrapper is byte-identical to 6.4 up to the call target
+        // (E8 F3 8B 04 00 | 85 C0 | 75 07 | E8 .. | EB EB | 5D C3), so the S
+        // switch uses the same eight-byte in-place block instead of the caller
+        // whitelist bridge.  The short jump reuses 0x42C4F0's 0x07 and lands on
+        // 0x42C4F8 (pop ebp; ret).  The branch site supplies the EB 07 byte.
+        const BYTE wait65[8] = {0xE8,0xF3,0x8B,0x04,0x00,0x85,0xC0,0x75};
+        const BYTE nop65[8] = {0x90,0x90,0x90,0x90,0x90,0x90,0x90,0xEB};
+        memcpy(layout.siteOriginal[SiteWaitCall], wait65, sizeof(wait65));
+        memcpy(layout.siteEnabled[SiteWaitCall], nop65, sizeof(nop65));
+        // Seven NOPs here plus the branch site's EB 07 form the same eight-byte
+        // block as 6.4.  Keeping the two sites disjoint (instead of folding the
+        // branch, as 6.4 does) lets the restore journal track both without a
+        // false "changed by another patch" conflict on the shared byte.
+        layout.siteLength[SiteWaitCall] = 7;
     }
     if (layout.profile == EngineProfileId::Ccz64) {
         layout.nativeSiteMask = 0;
-        // 6.4's dialog wrapper has an extra byte-local instruction and its
-        // display branch skips the verified blink block rather than using the
-        // later native toggle encodings.
+        // 6.4's dialog wrapper has an extra byte-local instruction; the enabled
+        // template keeps the original fourth byte, exactly like the upstream
+        // three-byte write at 0x42D5B0.
         layout.siteOriginal[SiteDialog][3] = 0x81;
         layout.siteEnabled[SiteDialog][3] = 0x81;
-        layout.siteOriginal[SiteDialogDisplay][1] = 0x1C;
-        layout.siteEnabled[SiteDialogDisplay][1] = 0x2C;
-        layout.siteOriginal[SiteExtendedDisplay][1] = 0x49;
-        layout.siteEnabled[SiteExtendedDisplay][1] = 0xF5;
+        // Upstream rewrites the shared wait call with eight bytes: seven NOPs
+        // plus a short jump that reuses the original displacement byte at
+        // 0x42C4F0.  The branch site is therefore folded into the wait call.
+        const BYTE wait64[8] = {0xE8,0x46,0x66,0xFF,0xFF,0x85,0xC0,0x75};
+        const BYTE nop64[8] = {0x90,0x90,0x90,0x90,0x90,0x90,0x90,0xEB};
+        memcpy(layout.siteOriginal[SiteWaitCall], wait64, sizeof(wait64));
+        memcpy(layout.siteEnabled[SiteWaitCall], nop64, sizeof(nop64));
+        layout.siteLength[SiteWaitCall] = 8;
+        layout.siteLength[SiteWaitBranch] = 0;
+        memset(layout.siteOriginal[SiteWaitBranch], 0, sizeof(layout.siteOriginal[SiteWaitBranch]));
+        memset(layout.siteEnabled[SiteWaitBranch], 0, sizeof(layout.siteEnabled[SiteWaitBranch]));
     }
+}
+
+// Drops every acceleration site the upstream 6.4 patch never writes.  Called
+// after the automatic and presentation resolvers so a later pass cannot put
+// them back.
+void ApplyUpstream64SiteSet(EngineLayout& layout) {
+    if (layout.profile != EngineProfileId::Ccz64) return;
+    const EngineSiteIndex retired[] = {SiteDialog3, SiteExtraDelay, SiteWaitBranch,
+        SiteDialogDisplay, SiteExtendedDisplay, SitePreviewTick};
+    for (EngineSiteIndex index : retired) layout.sites[index] = 0;
 }
 }
 
@@ -1171,6 +1282,7 @@ bool ResolveEngineLayout(const BYTE* bytes, EngineLayout& output, uintptr_t virt
         ResolveAnimationPresentation(bytes, layout, virtualBase);
         AppendRPresentationLayout(bytes, layout, virtualBase);
         AppendSPresentationLayout(bytes, layout, virtualBase);
+        ApplyUpstream64SiteSet(layout);
         BuildEnginePatchPlan(bytes, layout.plan.imageSize, layout, layout.plan, virtualBase, source);
         output = layout;
         return true;
@@ -1183,6 +1295,7 @@ bool ResolveEngineLayout(const BYTE* bytes, EngineLayout& output, uintptr_t virt
         ResolveAnimationPresentation(bytes, layout, virtualBase);
         AppendRPresentationLayout(bytes, layout, virtualBase);
         AppendSPresentationLayout(bytes, layout, virtualBase);
+        ApplyUpstream64SiteSet(layout);
         BuildEnginePatchPlan(bytes, layout.plan.imageSize, layout, layout.plan, virtualBase, source);
         output = layout;
         return true;
@@ -1195,6 +1308,7 @@ bool ResolveEngineLayout(const BYTE* bytes, EngineLayout& output, uintptr_t virt
         ResolveAnimationPresentation(bytes, layout, virtualBase);
         AppendRPresentationLayout(bytes, layout, virtualBase);
         AppendSPresentationLayout(bytes, layout, virtualBase);
+        ApplyUpstream64SiteSet(layout);
         BuildEnginePatchPlan(bytes, layout.plan.imageSize, layout, layout.plan, virtualBase, source);
         output = layout;
         return true;
@@ -1210,6 +1324,7 @@ bool ResolveEngineLayout(const BYTE* bytes, EngineLayout& output, uintptr_t virt
         ResolveAnimationPresentation(bytes, layout, virtualBase);
         AppendRPresentationLayout(bytes, layout, virtualBase);
         AppendSPresentationLayout(bytes, layout, virtualBase);
+        ApplyUpstream64SiteSet(layout);
         BuildEnginePatchPlan(bytes, 0, layout, layout.plan, virtualBase, source);
         layout.plan.status = EnginePlanStatus::Rejected;
         output = layout;
@@ -1218,22 +1333,29 @@ bool ResolveEngineLayout(const BYTE* bytes, EngineLayout& output, uintptr_t virt
 }
 
 namespace {
-constexpr size_t kSiteLengths[EngineSiteCount] = {
-    4, 4, 3, 5, 5, 1, 4, 2, 2, 2, 2
-};
 
 unsigned SiteCapability(EngineSiteIndex index) {
     static const unsigned values[EngineSiteCount] = {
         CapabilitySuperDialog, CapabilitySuperMapText, CapabilitySuperDelay,
         CapabilitySuperR, CapabilitySuperS | CapabilityPhase, CapabilityInput,
         CapabilityDialog3, CapabilityExtraDelay, CapabilitySuperS,
-        CapabilityDialogDisplay, CapabilityExtendedDisplay
+        CapabilityDialogDisplay, CapabilityExtendedDisplay, CapabilityPreviewTick
     };
     return index < EngineSiteCount ? values[index] : 0;
 }
 
 bool SiteRequired(const EngineLayout& layout, EngineSiteIndex index) {
-    return index < EngineSiteCount && (index != SiteDialog3 || layout.dialog3Applicable);
+    if (index >= EngineSiteCount) return false;
+    if (layout.profile == EngineProfileId::Ccz64) {
+        // 6.4 replicates the upstream super_speed()/stage_speed() writes only:
+        // exactly six sites.  Everything else belongs to the 6.5/6.6 feature
+        // set and is neither resolved nor required here.
+        return index == SiteDialog || index == SiteMapText || index == SiteDelay ||
+            index == SiteRWait || index == SiteWaitCall || index == SiteInputModifier;
+    }
+    // The 6.4 range-preview tick is an optional extra: 6.5/6.6 do not have it,
+    // so requiring it would reject their otherwise complete plans.
+    return (index != SiteDialog3 || layout.dialog3Applicable) && index != SitePreviewTick;
 }
 
 EngineSitePlan MakePlanSite(const Image& image, const EngineLayout& layout,
@@ -1324,12 +1446,14 @@ bool ResolveVersionEngineLayout(const BYTE* bytes, size_t imageSize,
     layout.stageUsesThis = profile != EngineProfileId::Ccz66;
     layout.phaseOwnedByPatch = profile == EngineProfileId::Ccz64;
     layout.dialog3Applicable = profile == EngineProfileId::Ccz66;
-    const uintptr_t sites64[EngineSiteCount] = {0x42D5B0,0x4327EF,0x40A985,0x429964,0x42C4E8,
-        0x413324,0,0x415B40,0x42C4EF,0x42C812,0x455CE5};
+    // The optional preview tick is never hard-coded here: the upstream 6.4
+    // patch has no range-preview, extra-delay or dialog-display writes.
+    const uintptr_t sites64[EngineSiteCount] = {0x42D5B0,0x4327EF,0x40A985,0x429965,0x42C4E8,
+        0x413324,0,0,0,0,0,0};
     const uintptr_t sites65[EngineSiteCount] = {0x42D5B0,0x4327EF,0x40A985,0x429965,0x42C4E8,
-        0x413324,0,0x415B40,0x42C4EF,0x42C812,0x455CE5};
+        0x413324,0,0x415B40,0x42C4EF,0x42C812,0x455CE5,0};
     const uintptr_t sites66[EngineSiteCount] = {0x42D5B0,0x4332A6,0x422DBA,0x429964,0x42C4E8,
-        0x413324,0x42DB2C,0x415B40,0x42C4EF,0x42C812,0x455CE5};
+        0x413324,0x42DB2C,0x415B40,0x42C4EF,0x42C812,0x455CE5,0};
     memcpy(layout.sites, profile == EngineProfileId::Ccz64 ? sites64 :
         profile == EngineProfileId::Ccz65 ? sites65 : sites66, sizeof(layout.sites));
     layout.waitWrapper = profile == EngineProfileId::Ccz66 ? 0x42C4E5 : 0x42C4E0;
@@ -1349,8 +1473,9 @@ bool ResolveVersionEngineLayout(const BYTE* bytes, size_t imageSize,
         layout.phaseCounter = 0x4750DF;
     }
     layout.capabilities = CapabilitySuperDialog|CapabilitySuperMapText|CapabilitySuperDelay|
-        CapabilitySuperR|CapabilitySuperS|CapabilityPhase|CapabilityInput|CapabilityExtraDelay|
-        CapabilityDialogDisplay|CapabilityExtendedDisplay|
+        CapabilitySuperR|CapabilitySuperS|CapabilityPhase|CapabilityInput|
+        (layout.phaseOwnedByPatch ? 0u :
+            (CapabilityExtraDelay|CapabilityDialogDisplay|CapabilityExtendedDisplay))|
         (layout.phaseOwnedByPatch ? 0u : CapabilityNativeSuper)|
         (layout.dialog3Applicable ? CapabilityDialog3 : 0u);
     if (resolved.profile == profile) {
@@ -1366,6 +1491,7 @@ bool ResolveVersionEngineLayout(const BYTE* bytes, size_t imageSize,
             resolved.nativeSuperBusy,resolved.phaseTable,resolved.phaseCounter};
         for (size_t i = 0; i < _countof(values); ++i) if (values[i]) *destinations[i] = values[i];
         layout.waitCallerCount = resolved.waitCallerCount;
+        layout.genericWaitCallers = resolved.genericWaitCallers;
         memcpy(layout.waitCallers, resolved.waitCallers, sizeof(layout.waitCallers));
         memcpy(layout.waitKinds, resolved.waitKinds, sizeof(layout.waitKinds));
     }
@@ -1373,10 +1499,13 @@ bool ResolveVersionEngineLayout(const BYTE* bytes, size_t imageSize,
     ResolveAnimationPresentation(bytes, layout, virtualBase);
     AppendRPresentationLayout(bytes, layout, virtualBase);
     AppendSPresentationLayout(bytes, layout, virtualBase);
+    ApplyUpstream64SiteSet(layout);
     for (size_t i = 0; i < EngineSiteCount; ++i) {
         if (!layout.sites[i]) continue;
-        if (!image.Contains(layout.sites[i], kSiteLengths[i]) ||
-            !CopyMemoryChecked(layout.siteOriginal[i], image.At(layout.sites[i]), kSiteLengths[i])) return false;
+        const size_t length = layout.siteLength[i];
+        if (!length || length > sizeof(layout.siteOriginal[i])) return false;
+        if (!image.Contains(layout.sites[i], length) ||
+            !CopyMemoryChecked(layout.siteOriginal[i], image.At(layout.sites[i]), length)) return false;
     }
     const uintptr_t dependencies[] = {layout.waitWrapper,layout.nativeStage,layout.timerContext,
         layout.phase,layout.speed,layout.sleep,layout.deadline,layout.pump,
@@ -1427,7 +1556,7 @@ bool BuildEnginePatchPlan(const BYTE* imageBytes, size_t imageSize, const Engine
     bool requiredOkay = true;
     for (size_t i = 0; i < EngineSiteCount; ++i) {
         const EngineSiteIndex index = static_cast<EngineSiteIndex>(i);
-        plan.sites[i] = MakePlanSite(image, layout, index, layout.sites[i], kSiteLengths[i],
+        plan.sites[i] = MakePlanSite(image, layout, index, layout.sites[i], layout.siteLength[i],
             layout.siteOriginal[i], layout.siteEnabled[i]);
         if (source == EngineAnalysisSource::Runtime) {
             plan.sites[i].rawFileOffset = SIZE_MAX;
@@ -1504,7 +1633,8 @@ bool BuildEnginePatchPlan(const BYTE* imageBytes, size_t imageSize, const Engine
     if (!layout.phaseOwnedByPatch && !image.Executable(layout.nativeSuper, 5)) requiredOkay = false;
     const unsigned requiredCapabilities = CapabilitySuperDialog|CapabilitySuperMapText|
         CapabilitySuperDelay|CapabilitySuperR|CapabilitySuperS|CapabilityPhase|CapabilityInput|
-        CapabilityExtraDelay|CapabilityDialogDisplay|CapabilityExtendedDisplay|
+        (layout.phaseOwnedByPatch ? 0u :
+            (CapabilityExtraDelay|CapabilityDialogDisplay|CapabilityExtendedDisplay))|
         (layout.phaseOwnedByPatch ? 0u : CapabilityNativeSuper) |
         (layout.dialog3Applicable ? CapabilityDialog3 : 0u);
     const unsigned missingCapabilities = requiredCapabilities & ~layout.capabilities;
@@ -1517,6 +1647,7 @@ bool BuildEnginePatchPlan(const BYTE* imageBytes, size_t imageSize, const Engine
         << L"; SignatureAttempts.Missing=" << layout.missingSignatureAttempts
         << L"; SignatureAttempts.Ambiguous=" << layout.ambiguousSignatureAttempts
         << L"; WaitCallers.Unique=" << layout.waitCallerCount
+        << L"; WaitCallers.Generic64=" << layout.genericWaitCallers
         << L"; WaitCallers.Ambiguous=" << layout.ambiguousWaitCallers
         << L"; MissingCapabilities=0x" << std::hex << missingCapabilities << L"; ";
     plan.evidence = evidence.str();

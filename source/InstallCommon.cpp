@@ -955,6 +955,25 @@ bool ValidateProxyAudio(const std::wstring& path, std::wstring& error) {
     return ReadWholeFile(path, bytes, error) && ValidateAudioBytes(bytes, true, error);
 }
 
+bool ValidateThirdPartyProxy(const std::wstring& path, std::wstring& error) {
+    // Third-party mods ship their own Koeicda.dll wrapper.  It cannot satisfy
+    // this patch's exact forwarder contract, but it is still a valid audio
+    // DLL that must be preserved for a clean uninstall.
+    std::vector<unsigned char> bytes;
+    if (!ReadWholeFile(path, bytes, error)) return false;
+    PeImage image;
+    if (!ParsePe(bytes, image, error)) return false;
+    if (!(image.nt->FileHeader.Characteristics & IMAGE_FILE_DLL)) {
+        error = L"第三方 Koeicda.dll 不是 DLL 镜像。";
+        return false;
+    }
+    if (!image.exports.VirtualAddress || !image.exports.Size) {
+        error = L"第三方 Koeicda.dll 缺少导出表，无法确认其音频代理身份。";
+        return false;
+    }
+    return true;
+}
+
 bool ValidateGear(const std::wstring& path, std::wstring& error) {
     std::vector<unsigned char> bytes;
     return ReadWholeFile(path, bytes, error) && ValidateGearBytesInternal(bytes, error, false);
@@ -1008,16 +1027,24 @@ TargetKind DetectTarget(const std::wstring& rootValue, std::wstring& detail,
     }
     if (resolvedDetection) *resolvedDetection = engine;
     const std::wstring proxy = JoinPath(root, L"Koeicda.dll");
-    if (ValidateOriginalAudio(proxy, error)) {
+    std::wstring proxyError;
+    if (ValidateOriginalAudio(proxy, proxyError)) {
         detail = std::wstring(L"检测到 ") + EngineProfileName(engine.profile) + L"，音频 DLL 尚未安装补丁。";
         return TargetKind::Clean;
     }
     const std::wstring original = JoinPath(root, L"Koeicda_org.dll");
     const std::wstring gear = JoinPath(root, L"GearNtKe.dll");
-    std::wstring proxyError, originalError, gearError;
-    if (ValidateProxyAudio(proxy, proxyError) && ValidateOriginalAudio(original, originalError) &&
-        ValidateGear(gear, gearError)) {
+    std::wstring originalError, gearError;
+    const bool originalValid = ValidateOriginalAudio(original, originalError);
+    const bool gearValid = ValidateGear(gear, gearError);
+    if (originalValid && gearValid && ValidateProxyAudio(proxy, proxyError)) {
         detail = std::wstring(L"检测到 ") + EngineProfileName(engine.profile) + L" 的旧版松散文件安装，可执行有限迁移。";
+        return TargetKind::Legacy;
+    }
+    if (originalValid && gearValid && ValidateThirdPartyProxy(proxy, proxyError)) {
+        detail = std::wstring(L"检测到 ") + EngineProfileName(engine.profile) +
+            L" 的第三方音频代理 Koeicda.dll。安装会备份第三方代理、原音频和齿轮 DLL；"
+            L"卸载时将恢复本次安装前的文件。";
         return TargetKind::Legacy;
     }
     detail = L"无法确认音频 DLL 与齿轮 DLL 的身份，已拒绝覆盖。\r\n代理检查：" + proxyError +
@@ -1132,7 +1159,11 @@ bool LoadManifest(const std::wstring& rootValue, Manifest& manifest, std::wstrin
         error = L"安装清单包含未知 InstallMode。";
         return false;
     }
-    if (_wcsicmp(CanonicalRoot(manifest.root).c_str(), root.c_str())) {
+    // Historical manifests stored "." for the installation root.  It is a
+    // relative marker, not an absolute path; resolve it against the manifest's
+    // own game directory so a moved or relocated game remains recoverable.
+    const std::wstring recordedRoot = manifest.root == L"." ? root : CanonicalRoot(manifest.root);
+    if (_wcsicmp(recordedRoot.c_str(), root.c_str())) {
         error = L"安装清单记录的游戏目录与当前目录不一致。\r\n清单：" + manifest.root + L"\r\n当前：" + root;
         return false;
     }
@@ -1222,29 +1253,37 @@ bool UpdateRuntimeStatus(const std::wstring& rootValue, EngineProfileId profile,
 }
 
 bool ValidateUninstall(const std::wstring& rootValue, Manifest& manifest, std::wstring& error,
-                       bool requireInstalledProxy) {
+                       bool requireInstalledProxy, bool requireBackups) {
     const std::wstring root = CanonicalRoot(rootValue);
     if (!LoadManifest(root, manifest, error)) return false;
     for (const FileRecord& record : manifest.files) {
         if (!record.existed) continue;
         const std::wstring backup = JoinPath(root, record.backup);
+        // Repair/update does not need the pre-install snapshots.  Missing
+        // baseline files are reconstructed from the verified Koeicda_org.dll
+        // where possible; a full uninstall still requires every snapshot.
+        if (!requireBackups && !FileExists(backup)) continue;
         if (!VerifyFile(backup, record.sha256, record.size, error)) {
             error = L"原始备份校验失败，卸载已停止。\r\n" + error;
             return false;
         }
     }
-    for (const FileRecord& record : manifest.versionSnapshots) {
-        if (record.existed && !VerifyFile(JoinPath(root, record.backup), record.sha256, record.size, error)) {
-            error = L"版本注入的安装前快照校验失败，未修改当前文件。\r\n" + error;
-            return false;
+    if (requireBackups) {
+        for (const FileRecord& record : manifest.versionSnapshots) {
+            if (record.existed && !VerifyFile(JoinPath(root, record.backup), record.sha256, record.size, error)) {
+                error = L"版本注入的安装前快照校验失败，未修改当前文件。\r\n" + error;
+                return false;
+            }
         }
     }
     if (requireInstalledProxy) {
         const std::wstring current = JoinPath(root, L"Koeicda.dll");
         std::wstring hash;
-        if (!ValidateProxyAudio(current, error) || !Sha256File(current, hash, error) ||
-            _wcsicmp(hash.c_str(), manifest.proxySha256.c_str())) {
-            error = L"当前 Koeicda.dll 不是清单记录的本补丁代理，卸载已停止。\r\n" + error;
+        // Older releases of this same proxy can carry a different file hash.
+        // Verify the forwarding contract instead of one exact build, then let
+        // repair/update record the new hash in the manifest.
+        if (!ValidateProxyAudio(current, error)) {
+            error = L"当前 Koeicda.dll 不是本补丁代理，卸载已停止。\r\n" + error;
             return false;
         }
         if (!Sha256File(JoinPath(root, L"Koeicda_org.dll"), hash, error) ||
@@ -1408,7 +1447,7 @@ bool InstallPatch(const std::wstring& rootValue, const PackagePayload& payload,
     Manifest manifest;
     const bool repair = detected == TargetKind::Installed;
     if (repair) {
-        if (!ValidateUninstall(root, manifest, error, true)) return false;
+        if (!ValidateUninstall(root, manifest, error, true, false)) return false;
         if (manifest.forced) {
             error = L"当前目录由旧版强制注入安装，升级和修复已停用；请先完整卸载旧版补丁后再安装。";
             return false;
@@ -1527,8 +1566,36 @@ bool InstallPatch(const std::wstring& rootValue, const PackagePayload& payload,
     const FileRecord& audioBaseline = manifest.files[manifest.mode == InstallMode::LegacySnapshot ? 1 : 0];
     const std::wstring baselineBackup = JoinPath(root, audioBaseline.backup);
     std::wstring baselineSource;
-    if (repair) baselineSource = baselineBackup;
-    else baselineSource = detected == TargetKind::Legacy ? JoinPath(root, L"Koeicda_org.dll") : JoinPath(root, L"Koeicda.dll");
+    if (repair) {
+        baselineSource = baselineBackup;
+        if (!FileExists(baselineSource) && manifest.mode == InstallMode::Clean) {
+            // Some historical installations lost the hidden baseline folder.
+            // The installed Koeicda_org.dll is a byte-for-byte copy of the
+            // original audio DLL, so it can safely restore that baseline.
+            const std::wstring original = JoinPath(root, L"Koeicda_org.dll");
+            std::wstring originalIdentity;
+            if (FileExists(original) && Sha256File(original, originalIdentity, error) &&
+                _wcsicmp(originalIdentity.c_str(), manifest.originalCopySha256.c_str()) == 0 &&
+                _wcsicmp(manifest.files[0].sha256.c_str(), manifest.originalCopySha256.c_str()) == 0) {
+                SetFileAttributesW(baselineDirectory.c_str(), FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_DIRECTORY);
+                if (EnsureDirectory(baselineDirectory, error) &&
+                    CopyPreserving(original, baselineBackup, error) &&
+                    VerifyFile(baselineBackup, manifest.files[0].sha256, manifest.files[0].size, error)) {
+                    SetFileAttributesW(baselineDirectory.c_str(), FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_DIRECTORY);
+                } else {
+                    error = L"原始音频备份缺失，且无法从 Koeicda_org.dll 重建：" + error;
+                    cleanupStage();
+                    return false;
+                }
+            } else {
+                error = L"原始音频备份缺失，Koeicda_org.dll 也无法作为恢复基线，修复已停止。";
+                cleanupStage();
+                return false;
+            }
+        }
+    } else {
+        baselineSource = detected == TargetKind::Legacy ? JoinPath(root, L"Koeicda_org.dll") : JoinPath(root, L"Koeicda.dll");
+    }
     if (!CopyPreserving(baselineSource, stagedOrg, error)) {
         cleanupStage();
         return false;
@@ -1697,7 +1764,7 @@ bool InstallPatch(const std::wstring& rootValue, const PackagePayload& payload,
     SetFileAttributesW(JoinPath(root, paths.directory).c_str(), FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_DIRECTORY);
     report = repair ? L"补丁已修复/更新，首次安装保存的原始备份和当前私有配置均已保留。" :
              (manifest.mode == InstallMode::LegacySnapshot ?
-              L"旧版安装已升级，并完整保存升级前的代理、原音频和齿轮 DLL。卸载时将恢复本次升级前的三个文件；共享 patch\\pl_06.ini 未被修改。" :
+              L"已在现有音频代理基础上完成兼容安装，并完整保存安装前的代理、原音频和齿轮 DLL。卸载时将恢复本次安装前的三个文件；共享 patch\\pl_06.ini 未被修改。" :
               L"补丁安装完成。卸载时将按清单逐字节恢复本次安装前的文件。共享 patch\\pl_06.ini 未被修改。" );
     if (manifest.versionFallback)
         report += std::wstring(L"\r\n已按 ") + EngineProfileName(manifest.profile) +

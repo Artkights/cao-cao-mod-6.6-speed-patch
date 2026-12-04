@@ -110,13 +110,15 @@ void ValidateFrames() noexcept {
         PopFrame("unwind");
     }
 }
-bool PushFrame(uintptr_t slot, uintptr_t nativeReturn, bool replace, unsigned role) noexcept {
+bool PushFrame(uintptr_t slot, uintptr_t nativeReturn, bool replace, unsigned role,
+    bool diagnose) noexcept {
     if (gDepth >= kDepthLimit) { PreserveNativePresentationUntilIdle();return false; }
     // A verified native frame anchors the child policy to the native stack.
     // The shared presentation gate removes it automatically after SEH/longjmp.
     const uintptr_t token = gProtect ? BeginAnimationPresentationScopeForFrame(false, slot) : 0;
     if (gProtect && !token) { PreserveNativePresentationUntilIdle();return false; }
-    const uintptr_t diagnostic=BeginPresentationDiagnostic(3,gHooks[role].address-gBase+kOrigin,role,-1,false);
+    const uintptr_t diagnostic = diagnose
+        ? BeginPresentationDiagnostic(3,gHooks[role].address-gBase+kOrigin,role,-1,false) : 0;
     gFrames[gDepth++] = {slot,nativeReturn,token,diagnostic,replace};
     InterlockedIncrement(&gActive);
     if (replace) *reinterpret_cast<uintptr_t*>(slot) = reinterpret_cast<uintptr_t>(&NoticeExitBridge);
@@ -168,7 +170,7 @@ extern "C" unsigned __cdecl NoticeEnter(unsigned role, uintptr_t* slot, uintptr_
     }
     if (role == GiftLoop) {
         if (gCancelNotice) { const auto diagnostic=BeginPresentationDiagnostic(3,0x4599DD,role,-1,true);EndPresentationDiagnostic(diagnostic,"skipped");return 1; }
-        PushFrame(nativeFrame + 4, 0, false, role);
+        PushFrame(nativeFrame + 4, 0, false, role, false);
         return 0;
     }
     uintptr_t nativeReturn = *slot;
@@ -217,7 +219,12 @@ extern "C" unsigned __cdecl NoticeEnter(unsigned role, uintptr_t* slot, uintptr_
         }
     }
     if (skip) { const auto diagnostic=BeginPresentationDiagnostic(3,gHooks[role].address-gBase+kOrigin,role,-1,true);EndPresentationDiagnostic(diagnostic,"skipped");return 1; }
-    PushFrame(reinterpret_cast<uintptr_t>(slot), *slot, true, role);
+    // 1.5.4: non-skip notices stay 100% native. gProtect is false in
+    // production, so no return address is replaced and no log is written.
+    // This keeps the battle message path (0x42F699 mode 2, which waits for
+    // the next click inside 0x42F433 -> 0x42C646) free of our exit bridge.
+    if (!gProtect) return 0;
+    PushFrame(reinterpret_cast<uintptr_t>(slot), *slot, true, role, true);
     return 0;
 }
 extern "C" uintptr_t __cdecl NoticeLeave() noexcept {
@@ -373,6 +380,10 @@ bool PrepareNoticePresentation(const EngineLayout& layout, uintptr_t gameBase, u
     }
     gPrepared=true; return true;
 }
+// cancelDialog activates the skip whitelist for the R system notices (scene
+// name, obtained items, chapter title). protectPresentation is false in
+// production: every non-skip notice then runs completely native, so the
+// battle message formatter never carries our exit bridge or a log write.
 bool ConfigureNoticePresentation(bool cancelDialog, bool protectPresentation) noexcept {
     if (!NoticePresentationIdle()) return false;
     const bool install=cancelDialog||protectPresentation;

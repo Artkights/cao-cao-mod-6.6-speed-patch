@@ -122,7 +122,12 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
     }
     case WM_COMMAND:
         if (LOWORD(wParam) == kSave && HIWORD(wParam) == BN_CLICKED) {
-            if (!SaveControls()) MessageBoxW(window, L"无法保存功能配置。", L"加速补丁", MB_ICONERROR);
+            if (!SaveControls()) {
+                NotifySilent(L"feature-save-failed",
+                    std::wstring(L"path=") + FeatureSettingsPath() +
+                    L"；已回退到上次生效设置，窗口内数值已回弹。");
+                LoadControls();
+            }
             return 0;
         }
         if (LOWORD(wParam) == kClose && HIWORD(wParam) == BN_CLICKED) {

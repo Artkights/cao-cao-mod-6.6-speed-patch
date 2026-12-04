@@ -210,10 +210,14 @@ void ValidateDisplay(const std::wstring& root) {
     Check(Display(root, L"S_00.eex", text, authored) && authored &&
         text.find(L"作者零关攻略。\r\n\r\n保留作者空行。") != std::wstring::npos &&
         text.find(L"100 金钱") == std::wstring::npos, "matching author section wins and preserves free-form paragraphs");
-    Check(Display(root, L"R_00.eex", text, authored) && authored &&
+    Check(Display(root, L"R_02.eex", text, authored) && authored &&
         text.find(L"第 02 关简易攻略") != std::wstring::npos &&
         text.find(L"作者二关攻略。") != std::wstring::npos,
-        "R script selects authored section for its resolved S battlefield");
+        "R script selects the authored section of its same-number battlefield");
+    Check(Display(root, L"R_05.eex", text, authored) && authored &&
+        text.find(L"第 02 关简易攻略") != std::wstring::npos &&
+        text.find(L"作者二关攻略。") != std::wstring::npos,
+        "R script without a same-number battlefield falls back to its jump target");
     Check(Display(root, L"S_06.eex", text, authored) && !authored &&
         text.find(L"本关暂无可整理的攻略信息。") != std::wstring::npos,
         "missing author section keeps generated fallback for that battlefield");
@@ -330,6 +334,8 @@ bool Prepare(const std::wstring& root) {
         WriteBytes(root + L"\\RS\\S_04.eex", emptyScene) &&
         WriteBytes(root + L"\\RS\\S_06.eex", NoGuideScenario()) &&
         WriteBytes(root + L"\\RS\\R_00.eex", JumpScenario(2)) &&
+        WriteBytes(root + L"\\RS\\R_02.eex", JumpScenario(2)) &&
+        WriteBytes(root + L"\\RS\\R_05.eex", JumpScenario(2)) &&
         WriteBytes(root + L"\\RS\\S_backup.eex", RewardScenario(999));
 }
 

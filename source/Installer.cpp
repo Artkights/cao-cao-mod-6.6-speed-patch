@@ -33,11 +33,20 @@ INT_PTR CALLBACK VersionSelectionProcedure(HWND window, UINT message, WPARAM wPa
     if (message == WM_INITDIALOG) {
         selection = reinterpret_cast<VersionSelection*>(lParam);
         SetWindowLongPtrW(window, DWLP_USER, reinterpret_cast<LONG_PTR>(selection));
-        const std::wstring note = L"将先备份主程序、音频 DLL、齿轮 DLL 和补丁配置，再按所选版本选择补丁载荷。"
+        std::wstring note = L"将先备份主程序、音频 DLL、齿轮 DLL 和补丁配置，再按所选版本选择补丁载荷。"
             L"选择版本不等于引擎布局已确认；实际启动与各功能仍须单独验证，未通过时不会显示为已就绪。"
             L"版本选择错误可能导致游戏异常，可通过安装清单卸载恢复。\r\n\r\n备份保存在游戏目录的 patch\\xiaoan64、65 或 66\\backup 下。\r\n游戏目录：" + selection->root;
+        if (selection->profile != EngineProfileId::Unknown) {
+            note += std::wstring(L"\r\n\r\n已从主程序版本资源读取到 ") +
+                EngineProfileName(selection->profile) + L"，已为你预选；确认无误可直接继续。";
+        }
         SetDlgItemTextW(window, IDC_VERSION_NOTE, note.c_str());
-        EnableWindow(GetDlgItem(window, IDOK), FALSE);
+        EnableWindow(GetDlgItem(window, IDOK), selection->profile != EngineProfileId::Unknown);
+        if (selection->profile != EngineProfileId::Unknown) {
+            CheckRadioButton(window, IDC_VERSION_64, IDC_VERSION_66,
+                selection->profile == EngineProfileId::Ccz64 ? IDC_VERSION_64 :
+                selection->profile == EngineProfileId::Ccz65 ? IDC_VERSION_65 : IDC_VERSION_66);
+        }
         return TRUE;
     }
     if (message != WM_COMMAND || !selection) return FALSE;
@@ -61,6 +70,13 @@ bool SelectMissingVersion(const Arguments& arguments, EngineDetection& detection
         !XiaoAnInstall::ValidatePe32Executable(XiaoAnInstall::JoinPath(arguments.root, L"Ekd5.exe"), error)) return false;
     VersionSelection choice;
     choice.root = arguments.root;
+    // Preselect the fixed version recorded in the executable.  Heavily
+    // modified bases often fail the automatic layout scan even though their
+    // version resource is intact; this avoids forcing a blind choice.
+    EngineDetection recorded;
+    std::wstring recordedError;
+    if (DetectVersionEngineProfile(arguments.root, recorded, recordedError))
+        choice.profile = recorded.profile;
     if (DialogBoxParamW(GetModuleHandleW(nullptr), MAKEINTRESOURCEW(IDD_VERSION_SELECT), nullptr,
         VersionSelectionProcedure, reinterpret_cast<LPARAM>(&choice)) != IDOK) {
         cancelled = true;
@@ -189,7 +205,7 @@ std::wstring BuildReadOnlyDiagnostic(const std::wstring& root, XiaoAnInstall::Ta
     std::wstring text = L"只读诊断：未写入游戏文件或安装清单。\r\n游戏目录：" + root + L"\r\n";
     text += L"目标状态：";
     text += target == XiaoAnInstall::TargetKind::Clean ? L"可识别的未安装游戏" :
-        target == XiaoAnInstall::TargetKind::Legacy ? L"旧版安装" :
+        target == XiaoAnInstall::TargetKind::Legacy ? L"已有音频代理（可兼容安装）" :
         target == XiaoAnInstall::TargetKind::Installed ? L"已安装" : L"未确认";
     text += L"\r\n" + targetDetail + L"\r\n";
     if (engine) {

@@ -6,6 +6,7 @@
 #include "FeatureSelection.h"
 #include "Guide.h"
 #include "Features.h"
+#include "HangWatchdog.h"
 #include "BattleRuntime.h"
 #include "BattleInfo.h"
 #include "FeatureUi.h"
@@ -24,6 +25,9 @@
 #include <errno.h>
 #include <string.h>
 #include <functional>
+#include <mmsystem.h>
+
+#pragma comment(lib, "winmm.lib")
 
 #pragma comment(linker, "/export:CDAudioClose=Koeicda_org.CDAudioClose,@1")
 #pragma comment(linker, "/export:CDAudioEjectMedia=Koeicda_org.CDAudioEjectMedia,@2")
@@ -70,7 +74,9 @@ enum AcceleratorCommand : WPARAM {
     CommandGearDown,
     CommandOpenConfig,
     CommandWheelUp,
-    CommandWheelDown
+    CommandWheelDown,
+    CommandToggleWindow,
+    CommandToggleAudio
 };
 using AddProcessFn = BOOL (__cdecl*)(HANDLE);
 using SetSpeedFn = void (__cdecl*)(int);
@@ -414,10 +420,28 @@ void LoadSettings() {
     gSettings.gearEnabled = get(15, 0, 0, 1) != 0;
     gSettings.gearRaw = get(16, 0, -128, 128);
     gSettings.shiftKey = get(35, 1, 0, 1) != 0;
-    for (int i = 0; i < 5; ++i) {
-        const int value = get(65 + i, gSettings.hotkeys[i], 1, 65535);
+    // Legacy 6.4 optimisation block: lines 32-50 map to opt_check[0..18]; line
+    // 36 is shared with the ctrl/shift choice, so index 4 always follows it.
+    for (int i = 0; i < 19; ++i) {
+        if (i == 4) continue;
+        gSettings.optCheck[i] = get(31 + i, 0, 0, 1) != 0;
+    }
+    gSettings.optCheck[4] = gSettings.shiftKey;
+    int healthBar = 100;
+    int merit = 50;
+    // Unavailable engine values keep the shipped defaults.
+    EngineLegacyOptDefaults(healthBar, merit);
+    gSettings.optEdit[0] = get(50, healthBar, 1, 100);
+    gSettings.optEdit[1] = get(51, merit, 0, 100);
+    for (int i = 0; i < 13; ++i) gSettings.rouCheck[i] = get(52 + i, 0, 0, 1) != 0;
+    for (int i = 0; i < 9; ++i) {
+        const int value = get(65 + i, gSettings.hotkeys[i], 0, 65535);
         const int key = value & 0xFF;
         const int modifiers = value >> 8;
+        if (!value) {
+            if (i >= 5) gSettings.hotkeys[i] = 0;   // unbound legacy hotkey
+            continue;
+        }
         if (key && !(modifiers & ~(HOTKEYF_SHIFT | HOTKEYF_CONTROL | HOTKEYF_ALT | HOTKEYF_EXT)))
             gSettings.hotkeys[i] = static_cast<WORD>(value);
     }
@@ -459,6 +483,10 @@ int ResolveKeyCommand(UINT key, BYTE modifiers) {
     for (int i = 0; i < 5; ++i) {
         if (MatchesKey(gSettings.hotkeys[i], key, modifiers)) return i;
     }
+    // Legacy hotkeys 5/6 are written into game memory (save/load) and must keep
+    // reaching the game, so only the window/audio toggles are captured here.
+    if (MatchesKey(gSettings.hotkeys[7], key, modifiers)) return CommandToggleWindow;
+    if (MatchesKey(gSettings.hotkeys[8], key, modifiers)) return CommandToggleAudio;
     return -1;
 }
 
@@ -484,7 +512,11 @@ bool CaptureKeyDown(UINT key, BYTE modifiers, bool nativeFallback) {
     const bool capture = command >= 0 || key == 'Z';
     if (!capture) return false;
     if (!LatchKey(key)) return true;
-    if (command >= 0) PostAcceleratorCommand(static_cast<AcceleratorCommand>(command));
+    if (command >= 0 && !PostAcceleratorCommand(static_cast<AcceleratorCommand>(command))) {
+        // No main window to route the command to: let the key reach the game.
+        ReleaseKey(key);
+        return false;
+    }
     if (nativeFallback && key == 'Z') {
         HANDLE release = CreateThread(nullptr, 0, [](void*) -> DWORD {
             while ((GetAsyncKeyState('Z') & 0x8000) &&
@@ -521,10 +553,41 @@ void StopKeyboardHook() {
     if (thread) PostThreadMessageW(thread, WM_QUIT, 0, 0);
 }
 
+// Legacy hotkey 7: hide/show the game window.  The visible state is derived
+// from the window itself, so repeated presses stay idempotent.
+void ToggleGameWindow() {
+    HWND window = gMainWindow;
+    if (!window || !IsWindow(window)) return;
+    if (IsWindowVisible(window)) {
+        ShowWindow(window, SW_HIDE);
+        return;
+    }
+    ShowWindow(window, SW_SHOW);
+    SetForegroundWindow(window);
+}
+
+// Legacy hotkey 8: pause/resume the CD audio.  The MCI string path needs no ABI
+// assumptions; when the game has no CD device the call fails and nothing
+// happens.
+bool gAudioPaused = false;
+void ToggleGameAudio() {
+    const wchar_t* command = gAudioPaused ? L"resume cdaudio" : L"pause cdaudio";
+    if (mciSendStringW(command, nullptr, 0, nullptr) == 0)
+        gAudioPaused = !gAudioPaused;
+}
+
 void ExecuteAcceleratorCommand(AcceleratorCommand command) {
     if (!HasFeature(XiaoAnInstall::FeatureAccelerator) || InterlockedCompareExchange(&gUninstalling, FALSE, FALSE)) return;
     if (command == CommandOpenConfig) {
         if (!gDialog) OpenConfig(gMainWindow);
+        return;
+    }
+    if (command == CommandToggleWindow) {
+        ToggleGameWindow();
+        return;
+    }
+    if (command == CommandToggleAudio) {
+        ToggleGameAudio();
         return;
     }
     if (!gCompatible) return;
@@ -566,7 +629,12 @@ LRESULT CALLBACK MainProc(HWND window, UINT message, WPARAM wParam, LPARAM lPara
     if (message == WM_COMMAND && HIWORD(wParam) == 0) {
         if (LOWORD(wParam) == kConfigure && HasFeature(XiaoAnInstall::FeatureAccelerator)) { OpenConfig(window); return 0; }
         if (LOWORD(wParam) == kSave && HasFeature(XiaoAnInstall::FeatureAccelerator)) {
-            if (!SaveSettings()) MessageBoxW(window, L"无法保存加速配置。", L"加速补丁", MB_ICONERROR);
+            if (!SaveSettings()) {
+                std::wstring detail(L"caller=menu path=");
+                detail += gConfigPath;
+                detail += L" win32=" + std::to_wstring(GetLastError()) + L"；本次仅本局生效。";
+                NotifySilent(L"config-save-failed", detail);
+            }
             return 0;
         }
         if (LOWORD(wParam) == kFeatures && (HasFeature(XiaoAnInstall::FeatureAccelerator) || HasFeature(XiaoAnInstall::FeatureBattleStats))) { OpenFeatureSettings(window, gDirectory); return 0; }
@@ -577,6 +645,10 @@ LRESULT CALLBACK MainProc(HWND window, UINT message, WPARAM wParam, LPARAM lPara
     }
     if (message == WM_MOUSEWHEEL) WheelCommand(wParam);
     if (message == WM_NCDESTROY) {
+        if (gAudioPaused) {
+            mciSendStringW(L"resume cdaudio", nullptr, 0, nullptr);
+            gAudioPaused = false;
+        }
         if (gDialog) DestroyWindow(gDialog);
         CloseGuide();
         CloseBattleInfo();
@@ -720,6 +792,9 @@ LRESULT DispatchMessageForWindow(const MSG* message) {
 }
 
 LRESULT WINAPI PatchedDispatch(const MSG* message) {
+    // Message dispatch is the game thread's other heartbeat: it keeps the hang
+    // watchdog quiet while the game is busy outside the wait bridge.
+    HangWatchdogTick(message ? message->hwnd : nullptr);
     if (!AwaitStartup() || !StartupUiAvailable()) return DispatchMessageForWindow(message);
     if (message) {
         AttachWindow(message->hwnd);
@@ -1103,8 +1178,12 @@ DWORD InitializeWorker() {
         if (!XiaoAnInstall::LoadManifest(gDirectory, installedManifest, error) ||
             installedManifest.profile != CompiledEngineProfile()) {
             RejectScenarioCapture();
-            MessageBoxW(nullptr, L"补丁清单无法确认，已停用可选功能。请运行安装器修复。",
-                L"加速补丁", MB_ICONERROR);
+            NotifySilent(L"manifest-unconfirmed",
+                std::wstring(L"清单=") +
+                XiaoAnInstall::ManifestPath(gDirectory, CompiledEngineProfile()) +
+                L" error=" + error + L"；已停用可选功能，游戏按原版继续运行。");
+            UpdateCompatibilityStatus(false, EngineDetection(), 0, 0,
+                L"补丁清单无法确认，已停用可选功能。");
             return 0;
         }
         versionFallback = installedManifest.versionFallback;
@@ -1112,8 +1191,12 @@ DWORD InitializeWorker() {
     if (!LoadInstalledFeatures(gDirectory, CompiledEngineProfile()) ||
         (hasManifest && gInstalledFeatures != installedManifest.featureMask)) {
         RejectScenarioCapture();
-        MessageBoxW(nullptr, L"补丁功能状态与清单不一致，已停用可选功能。请运行安装器修复。",
-            L"加速补丁", MB_ICONERROR);
+        NotifySilent(L"feature-state-mismatch",
+            std::wstring(L"清单掩码=") + std::to_wstring(installedManifest.featureMask) +
+            L" 实际掩码=" + std::to_wstring(gInstalledFeatures) +
+            L"；已停用可选功能，游戏按原版继续运行。");
+        UpdateCompatibilityStatus(false, EngineDetection(), 0, 0,
+            L"补丁功能状态与清单不一致，已停用可选功能。");
         return 0;
     }
     gRequestedFeatures = gInstalledFeatures;
@@ -1130,8 +1213,23 @@ DWORD InitializeWorker() {
              _wcsicmp(installedManifest.planSha256.c_str(), planHash.c_str())))) {
         RecordRuntimeStartup(L"disk-identity-failed", error);
         RejectScenarioCapture();
-        MessageBoxW(nullptr, L"主程序、载荷或安装计划与清单不一致，已停用可选功能。请运行安装器重新检测。",
-            L"加速补丁", MB_ICONERROR);
+        {
+            std::wstring detail(L"profile=");
+            detail += diskDetection.profile == CompiledEngineProfile() ? L"match" : L"mismatch";
+            detail += L" exeSha256=";
+            detail += (!hasManifest || installedManifest.executableSha256.empty() ||
+                _wcsicmp(installedManifest.executableSha256.c_str(), diskDetection.exeSha256.c_str()) == 0) ?
+                L"ok" : L"diff";
+            detail += L" planSha256=";
+            detail += (hasManifest && !versionFallback && !installedManifest.planSha256.empty() &&
+                _wcsicmp(installedManifest.planSha256.c_str(), planHash.c_str()) != 0) ? L"diff" : L"ok";
+            detail += L" error=";
+            detail += error;
+            detail += L"；已停用可选功能，需运行安装器重新检测。";
+            NotifySilent(L"disk-identity-rejected", detail);
+        }
+        UpdateCompatibilityStatus(false, diskDetection, 0, 0,
+            L"主程序、载荷或安装计划与清单不一致，已停用可选功能。");
         return 0;
     }
     const bool packed = diskDetection.packedContainer || diskDetection.requiresRuntimeValidation;
@@ -1153,8 +1251,8 @@ DWORD InitializeWorker() {
         }
         RejectScenarioCapture();
         CompleteStartup();
-        MessageBoxW(nullptr, (L"补丁未能确认所需运行时入口，已保留音频并停止可选功能。\r\n" + error +
-            L"\r\n详细结果见补丁 diagnostics\\runtime.log。").c_str(), L"加速补丁", MB_ICONWARNING);
+        NotifySilent(L"runtime-entry-unconfirmed",
+            L"error=" + error + L"；已保留音频代理、停用可选功能。");
         return 0;
     }
     detection.container = diskDetection.container;
@@ -1203,6 +1301,7 @@ DWORD InitializeWorker() {
     }
     if (HasFeature(XiaoAnInstall::FeatureAccelerator)) {
         SetNativeToggleHandler(&NativeSuperCommand);
+        SetRuntimeLog(RecordRuntimeStartup);
         gCompatible = InitializeEngine(versionFallback);
         RecordRuntimeStartup(gCompatible ? L"engine-ready" : L"engine-failed", EngineError());
         if (!gCompatible) {
@@ -1254,9 +1353,12 @@ DWORD InitializeWorker() {
     CompleteScenarioCapture(HasFeature(XiaoAnInstall::FeatureGuide) || HasFeature(XiaoAnInstall::FeatureBattleStats));
     InterlockedExchange(&gStartupAccepted, readyFeatures ? TRUE : FALSE);
     CompleteStartup();
-    if (ShouldShowStartupReadinessNotice(runtimeRequired, readyFeatures, partialFeatures, gRequestedFeatures))
-        MessageBoxW(nullptr, (L"补丁已按实际能力启用，以下项目尚未完全就绪：\r\n" + summary +
-            L"\r\n详细结果见补丁 diagnostics\\runtime.log。").c_str(), L"加速补丁", MB_ICONWARNING);
+    if (ShouldShowStartupReadinessNotice(runtimeRequired, readyFeatures, partialFeatures, gRequestedFeatures)) {
+        wchar_t counts[128] = {};
+        swprintf_s(counts, L"runtimeRequired=%d ready=%u/%u partial=%u detail=",
+            runtimeRequired ? 1 : 0, readyFeatures, gRequestedFeatures, partialFeatures);
+        NotifySilent(L"startup-notice-suppressed", std::wstring(counts) + summary);
+    }
     else if (partialFeatures || readyFeatures != gRequestedFeatures)
         RecordRuntimeStartup(L"startup-notice-install-only",
             L"加壳、受保护或版本回退构建的未就绪提示已在安装/更新补丁时显示一次；本次启动仅记录诊断，不再弹窗。");
@@ -1297,11 +1399,18 @@ DWORD WINAPI Initialize(void*) {
         try { if (gUnIntercept) gUnIntercept(); } catch (...) {}
         RejectScenarioCapture();
         CompleteStartup();
+        NotifySilent(L"initialize-failed", L"初始化过程中抛出异常，已回滚各子系统；游戏已解除启动等待。");
         MessageBoxW(nullptr, L"加速补丁初始化失败。游戏已解除启动等待，请重新启动后重试。",
             L"加速补丁", MB_ICONERROR);
         return 0;
     }
 }
+}
+
+// 1.7.1: 运行期提示统一出口。除卸载、初始化失败、存档事务与攻略导出外，
+// 补丁不再弹窗，全部写进 diagnostics\runtime.log 供事后排查。
+void NotifySilent(const wchar_t* event, const std::wstring& detail) {
+    RecordRuntimeStartup(event, detail);
 }
 
 void CommitSettings() {
@@ -1311,7 +1420,9 @@ void CommitSettings() {
         else RestoreFailedFeatureSettings();
         if (!gReportedError) {
             gReportedError = true;
-            MessageBoxW(gMainWindow, EngineError(), L"加速补丁", MB_ICONERROR);
+            const wchar_t* reason = EngineError()[0] ? EngineError() : L"<empty>";
+            NotifySilent(L"apply-settings-rejected",
+                std::wstring(L"engineError=") + reason + L"；已回退到上次生效设置。");
         }
         SyncConfig();
         return;
@@ -1327,7 +1438,22 @@ void CommitSettings() {
         if (wcsstr(error, L"超级加速 S")) gSettings.superFlags[4] = false;
         if (!gReportedError) {
             gReportedError = true;
-            MessageBoxW(gMainWindow, error, L"加速补丁", MB_ICONERROR);
+            std::wstring detail(L"engineError=");
+            detail += error;
+            detail += L" disabled=";
+            bool first = true;
+            for (int i = 0; i < 5; ++i) {
+                if (gSettings.superFlags[i]) continue;
+                if (gHasAppliedSettings && !gAppliedSettings.superFlags[i]) continue;
+                if (!first) detail += L",";
+                detail += L"super" + std::to_wstring(i);
+                first = false;
+            }
+            if (gHasAppliedSettings && gAppliedSettings.phaseEnabled && !gSettings.phaseEnabled) {
+                if (!first) detail += L",";
+                detail += L"phase";
+            }
+            NotifySilent(L"feature-degraded", detail);
         }
     }
     const bool gearReady = gAddProcess && gSetSpeed && gAddProcess(GetCurrentProcess());
@@ -1336,7 +1462,8 @@ void CommitSettings() {
         if (gSetSpeed) gSetSpeed(0);
         if (gSettings.gearEnabled) {
             gSettings.gearEnabled = false;
-            MessageBoxW(gMainWindow, L"无法加载或启用齿轮加速模块。", L"加速补丁", MB_ICONERROR);
+            NotifySilent(L"gear-module-failed",
+                L"GearNtKe.dll 加载或原生时钟槽提交失败；已关闭齿轮，阶段与超级加速保留。");
         }
     }
     gAppliedSettings = gSettings;
@@ -1359,20 +1486,48 @@ bool SaveSettings() {
     gConfigLines[15] = gSettings.gearEnabled;
     gConfigLines[16] = gSettings.gearRaw;
     gConfigLines[35] = gSettings.shiftKey;
-    for (int i = 0; i < 5; ++i) gConfigLines[65 + i] = gSettings.hotkeys[i];
+    for (int i = 0; i < 19; ++i) {
+        if (i == 4) continue;
+        gConfigLines[31 + i] = gSettings.optCheck[i];
+    }
+    gConfigLines[50] = gSettings.optEdit[0];
+    gConfigLines[51] = gSettings.optEdit[1];
+    for (int i = 0; i < 13; ++i) gConfigLines[52 + i] = gSettings.rouCheck[i];
+    for (int i = 0; i < 9; ++i) gConfigLines[65 + i] = gSettings.hotkeys[i];
     wchar_t folder[32768], privateFolder[32768], temporary[32768];
     swprintf_s(folder, L"%s\\patch", gDirectory);
-    if (!CreateDirectoryW(folder, nullptr) && GetLastError() != ERROR_ALREADY_EXISTS) return false;
+    if (!CreateDirectoryW(folder, nullptr) && GetLastError() != ERROR_ALREADY_EXISTS) {
+        NotifySilent(L"config-save-step-failed",
+            std::wstring(L"step=patch-dir path=") + folder + L" win32=" + std::to_wstring(GetLastError()));
+        return false;
+    }
     wcscpy_s(privateFolder, PatchPrivatePath(gDirectory, CompiledEngineProfile()).c_str());
-    if (!CreateDirectoryW(privateFolder, nullptr) && GetLastError() != ERROR_ALREADY_EXISTS) return false;
+    if (!CreateDirectoryW(privateFolder, nullptr) && GetLastError() != ERROR_ALREADY_EXISTS) {
+        NotifySilent(L"config-save-step-failed",
+            std::wstring(L"step=private-dir path=") + privateFolder + L" win32=" + std::to_wstring(GetLastError()));
+        return false;
+    }
     swprintf_s(temporary, L"%s.tmp", gConfigPath);
     FILE* file = nullptr;
-    if (_wfopen_s(&file, temporary, L"wb") != 0) return false;
+    if (_wfopen_s(&file, temporary, L"wb") != 0) {
+        NotifySilent(L"config-save-step-failed",
+            std::wstring(L"step=temp-open path=") + temporary + L" win32=" + std::to_wstring(GetLastError()));
+        return false;
+    }
     bool success = true;
     for (int value : gConfigLines) if (fprintf(file, "%d\r\n", value) < 0) success = false;
     if (fflush(file) != 0) success = false;
     if (fclose(file) != 0) success = false;
-    if (success) success = MoveFileExW(temporary, gConfigPath, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != 0;
+    if (success) {
+        if (MoveFileExW(temporary, gConfigPath, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) == 0) {
+            NotifySilent(L"config-save-step-failed",
+                std::wstring(L"step=replace path=") + gConfigPath + L" win32=" + std::to_wstring(GetLastError()));
+            success = false;
+        }
+    } else {
+        NotifySilent(L"config-save-step-failed",
+            std::wstring(L"step=write-or-close path=") + temporary + L" win32=" + std::to_wstring(GetLastError()));
+    }
     if (!success) DeleteFileW(temporary);
     return success;
 }

@@ -72,6 +72,10 @@ struct GuideTestStats {
     size_t matchedAiCommands = 0;
     size_t changingAiCommands = 0;
     size_t dialogEntries = 0;
+    size_t duelEntries = 0;
+    size_t storyEntries = 0;
+    size_t statusEntries = 0;
+    size_t itemEntries = 0;
     size_t ambushEntries = 0;
     size_t aiEntries = 0;
     size_t stateEntries = 0;
@@ -91,4 +95,8 @@ bool BuildGuideScriptTextForTest(const std::vector<unsigned char>& bytes,
 #ifdef XA66_TEST
 struct BattleResourceSnapshot;
 bool CaptureGuideResourcesForTest(const wchar_t* root, BattleResourceSnapshot& snapshot);
+bool BuildGuideRStoryTextForTest(const std::vector<unsigned char>& bytes,
+    const std::vector<std::wstring>& people, const std::vector<std::wstring>& items,
+    std::wstring& text, std::wstring& diagnostics,
+    const std::vector<int>* itemKinds = nullptr);
 #endif

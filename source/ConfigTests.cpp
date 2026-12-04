@@ -169,11 +169,13 @@ bool GuideConditionalExtensionMatches(bool enabled) {
 }
 
 bool InitializeEngine(bool) { return true; }
+void SetRuntimeLog(void (*)(const wchar_t*, const std::wstring&)) {}
 bool ApplyEngineState(const Settings&) { return true; }
 void RestoreEngine() {}
 void SetNativeToggleHandler(void (__cdecl*)()) {}
 const wchar_t* EngineError() { return L"test"; }
 int CurrentGamePhase() { return 0; }
+bool EngineLegacyOptDefaults(int& healthBar, int& merit) { healthBar = 100; merit = 50; return true; }
 void SyncConfig() {}
 bool OpenConfig(HWND) { return true; }
 bool HandleConfigMessage(MSG*) { return false; }
@@ -501,6 +503,48 @@ int main() {
         "keydown latch suppresses hook/native duplicates until keyup");
     ReleaseKey('Z');
     check(gConfigLines[30] == 77, "unrelated numeric fields preserved without enabling functionality");
+    // Legacy 6.4 optimisation/routine block: line 36 is shared with shiftKey.
+    gSettings = Settings();
+    gSettings.shiftKey = false;
+    gSettings.optCheck[0] = true;
+    gSettings.optCheck[3] = true;
+    gSettings.optEdit[0] = 80;
+    gSettings.optEdit[1] = 20;
+    gSettings.rouCheck[0] = true;
+    gSettings.rouCheck[12] = true;
+    gSettings.hotkeys[7] = MAKEWORD('N', 0);
+    gSettings.hotkeys[8] = MAKEWORD('M', 0);
+    check(SaveSettings(), "save the legacy 6.4 switch block");
+    check(gConfigLines[31] == 1 && gConfigLines[34] == 1 && gConfigLines[35] == 0 &&
+        gConfigLines[50] == 80 && gConfigLines[51] == 20 &&
+        gConfigLines[52] == 1 && gConfigLines[64] == 1 &&
+        gConfigLines[72] == 'N' && gConfigLines[73] == 'M',
+        "legacy switch block maps to the documented pl_06.ini lines");
+    gSettings = Settings();
+    LoadSettings();
+    check(gSettings.optCheck[0] && gSettings.optCheck[3] && !gSettings.optCheck[4] &&
+        !gSettings.shiftKey && gSettings.optCheck[4] == gSettings.shiftKey,
+        "optimisation switches and the shared ctrl/shift line stay in sync");
+    check(gSettings.optEdit[0] == 80 && gSettings.optEdit[1] == 20 &&
+        gSettings.rouCheck[0] && gSettings.rouCheck[12] && !gSettings.rouCheck[1],
+        "optimisation values and routine switches persist");
+    check(gSettings.hotkeys[7] == MAKEWORD('N', 0) && gSettings.hotkeys[8] == MAKEWORD('M', 0),
+        "window and audio hotkeys persist");
+    check(ResolveKeyCommand('N', 0) == CommandToggleWindow &&
+        ResolveKeyCommand('M', 0) == CommandToggleAudio &&
+        ResolveKeyCommand('P', 0) == -1,
+        "legacy save/load hotkeys are never captured by the proxy hook");
+    gConfigLines[50] = 0;
+    gConfigLines[51] = 101;
+    gConfigLines[52] = 7;
+    gConfigLines[72] = 0;
+    _wfopen_s(&file, gConfigPath, L"wb");
+    for (int n : gConfigLines) fprintf(file, "%d\r\n", n);
+    fclose(file);
+    gSettings = Settings(); LoadSettings();
+    check(gSettings.optEdit[0] == 100 && gSettings.optEdit[1] == 50 &&
+        !gSettings.rouCheck[0] && gSettings.hotkeys[7] == 0,
+        "invalid legacy values revert to the documented defaults");
     gConfigLines[11] = -1;
     gConfigLines[14] = 0;
     gConfigLines[16] = 999;

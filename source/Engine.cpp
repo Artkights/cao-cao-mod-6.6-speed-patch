@@ -1,11 +1,17 @@
 #include "Patch.h"
 #include "EngineLayout.h"
+#include "EngineIo.h"
+#include "Legacy64.h"
+#include "LegacySwitches.h"
 #include "PeImage.h"
 #include "Features.h"
+#include "HangWatchdog.h"
+#include "NoticePresentation.h"
 #include <mmsystem.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+#include <atomic>
 
 #pragma comment(lib, "winmm.lib")
 
@@ -39,6 +45,7 @@ Site gSites[] = {
     {0x42C4EF, 2, {0x75, 0x07}, {}, CapabilitySuperS, true},
     {0x42C812, 2, {0xE8, 0x29}, {}, CapabilityDialogDisplay, true},
     {0x455CE5, 2, {0xE8, 0x56}, {}, CapabilityExtendedDisplay, true},
+    {0x4416C6, 2, {0x6A, 0x04}, {}, CapabilityPreviewTick, true},
     {0x4250E6, 5, {}, {}, CapabilityNativeSuper, true}
 };
 const size_t kSiteCount = sizeof(gSites) / sizeof(gSites[0]);
@@ -50,7 +57,7 @@ EngineLayout DefaultLayout() {
     layout.nativeSiteMask = (1u << SiteDialog3)|(1u << SiteExtraDelay)|(1u << SiteWaitBranch)|
         (1u << SiteDialogDisplay)|(1u << SiteDialog)|(1u << SiteMapText)|(1u << SiteExtendedDisplay);
     const uintptr_t sites[EngineSiteCount] = {0x42D5B0,0x4332A6,0x422DBA,0x429964,0x42C4E8,
-        0x413324,0x42DB2C,0x415B40,0x42C4EF,0x42C812,0x455CE5};
+        0x413324,0x42DB2C,0x415B40,0x42C4EF,0x42C812,0x455CE5,0};
     memcpy(layout.sites, sites, sizeof(sites));
     layout.nativeStage = 0x4750E0;
     layout.nativeSuper = 0x4250E6;
@@ -69,7 +76,7 @@ EngineLayout DefaultLayout() {
     const BYTE enabled[EngineSiteCount][8] = {
         {0xC2,0x0C,0,0xE8},{0xC2,0x10,0,0x6A},{0xC2,0x04,0},
         {0x90,0x90,0x90,0x90,0x90},{},{0x10},{0xC2,0x04,0,0x6A},
-        {0xEB,0x06},{0xEB,0x07},{0xEB,0x1D},{0xEB,0xF5}
+        {0xEB,0x06},{0xEB,0x07},{0xEB,0x1D},{0xEB,0xF5},{0x6A,0x00}
     };
     memcpy(layout.siteEnabled, enabled, sizeof(enabled));
     layout.capabilities = CapabilitySuperDialog|CapabilitySuperMapText|CapabilitySuperDelay|
@@ -110,7 +117,10 @@ bool gNativeDataAvailable = false;
 bool gSuperR = false;
 bool gSuperS = false;
 bool gPhaseInstalled = false;
-thread_local bool gSuperBusy = false;
+// True while at least one 6.4 legacy switch is active, so the last apply that
+// turns everything off still writes the native bytes back.
+bool gLegacyApplied = false;
+thread_local volatile LONG gSuperBusy = 0;
 thread_local bool gSuperScheduled = false;
 thread_local ULONGLONG gSuperLast = 0;
 #ifdef XA66_TEST
@@ -265,9 +275,11 @@ void SetSiteMismatch(const wchar_t* prefix, const Site& site, const BYTE* expect
 }
 
 bool WriteProtectedBytes(uintptr_t address, const BYTE* bytes, size_t length, bool executable) {
-    if (!bytes || !length || length > 8 || !LiveRange(address, length, executable)) return false;
+    // Site writes stay within eight bytes; the legacy compatibility module may
+    // write whole code blocks (up to a few hundred bytes) through this helper.
+    if (!bytes || !length || length > 512 || !LiveRange(address, length, executable)) return false;
     BYTE* location = At(address);
-    struct Segment { BYTE* address; size_t length; DWORD protection; } segments[2] = {};
+    struct Segment { BYTE* address; size_t length; DWORD protection; } segments[8] = {};
     size_t count = 0, offset = 0;
     bool prepared = true;
     while (offset < length && count < ARRAYSIZE(segments)) {
@@ -311,6 +323,7 @@ bool WriteProtectedBytes(uintptr_t address, const BYTE* bytes, size_t length, bo
 }
 
 bool WriteSite(const Site& site, const BYTE* bytes, bool rollback = false) {
+    if (!site.length || site.length > sizeof(site.original)) return false;
 #ifdef XA66_TEST
     if (!rollback && gFailWrite >= 0 && gWriteCount++ == gFailWrite) return false;
 #else
@@ -513,16 +526,78 @@ static int LegacyStageDelay(int value, int& counter) {
     return delay;
 }
 
+void (*gRuntimeLog)(const wchar_t*, const std::wstring&) = nullptr;
+std::atomic<unsigned> gPhaseTraceBits[8] = {};
+std::atomic<unsigned> gPhaseSettingsBits = 0;
+
+void TracePhaseOnce(BYTE rawPhase, int mappedPhase) {
+    const unsigned word = rawPhase >> 5;
+    const unsigned bit = 1u << (rawPhase & 31);
+    if (gPhaseTraceBits[word].fetch_or(bit) & bit) return;
+    if (!gRuntimeLog) return;
+    BYTE scene = 0xFF;
+    if (gLayout.sceneState) ReadBytes(gLayout.sceneState, &scene, sizeof(scene));
+    const unsigned flags = gPhaseSettingsBits.load(std::memory_order_relaxed);
+    wchar_t detail[160] = {};
+    swprintf_s(detail, L"raw=%u mapped=%d scene=%u phaseEnabled=%d superEnabled=%d",
+        static_cast<unsigned>(rawPhase), mappedPhase, static_cast<unsigned>(scene),
+        (flags & 1u) ? 1 : 0, (flags & 2u) ? 1 : 0);
+    gRuntimeLog(L"phase-sample", detail);
+}
+
+// First-hit-per-(caller, decision) trace for the super wait bridge. A release
+// user can reproduce one battle and see exactly which callers still fall back
+// to native timing and why, without flooding the log on the hot path.
+struct SuperSampleEntry {
+    uintptr_t caller;
+    unsigned char code;
+};
+SuperSampleEntry gSuperSamples[256] = {};
+unsigned gSuperSampleCount = 0;
+thread_local uintptr_t gSuperSampleLastCaller = 0;
+thread_local unsigned char gSuperSampleLastCode = 0xFF;
+
+void TraceSuperDecision(uintptr_t caller, int kind, int camp, unsigned char code,
+    const wchar_t* decision) {
+    // The hang watchdog keeps every decision, not only the first one per caller,
+    // so a report ends with the waits that led into the freeze.
+    BYTE scene = 0xFF;
+    if (gLayout.sceneState) ReadBytes(gLayout.sceneState, &scene, sizeof(scene));
+    HangWatchdogRecord(caller, kind, camp, static_cast<int>(scene), code);
+    if (!gRuntimeLog) return;
+    if (caller == gSuperSampleLastCaller && code == gSuperSampleLastCode) return;
+    for (unsigned i = 0; i < gSuperSampleCount; ++i)
+        if (gSuperSamples[i].caller == caller && gSuperSamples[i].code == code) {
+            gSuperSampleLastCaller = caller;
+            gSuperSampleLastCode = code;
+            return;
+        }
+    if (gSuperSampleCount >= ARRAYSIZE(gSuperSamples)) return;
+    gSuperSamples[gSuperSampleCount].caller = caller;
+    gSuperSamples[gSuperSampleCount].code = code;
+    ++gSuperSampleCount;
+    gSuperSampleLastCaller = caller;
+    gSuperSampleLastCode = code;
+    wchar_t detail[192] = {};
+    swprintf_s(detail, L"caller=%08X kind=%d camp=%d scene=%u decision=%ls",
+        static_cast<unsigned>(caller), kind, camp, static_cast<unsigned>(scene), decision);
+    gRuntimeLog(L"super-sample", detail);
+}
+
 int __cdecl LegacyPhaseHelper(uintptr_t context) {
+    HangWatchdogTick();
     if (!gPhaseInstalled || !gPhaseDataAvailable || !gLayout.speed || !gLayout.phase ||
         (!gLayout.phaseOwnedByPatch && (!gLayout.phaseTable || !gLayout.phaseCounter)) ||
         !gLayout.sleep) return NativeStageCall(context);
 
-    BYTE phase = 0;
+    BYTE rawPhase = 0;
     BYTE value = 0;
     BYTE counter = 0;
-    if (!ReadBytes(gLayout.phase, &phase, sizeof(phase)) || phase >= 3)
+    if (!ReadBytes(gLayout.phase, &rawPhase, sizeof(rawPhase)))
         return NativeStageCall(context);
+    const int phase = EffectivePhaseIndex(rawPhase);
+    TracePhaseOnce(rawPhase, phase);
+    if (phase < 0) return NativeStageCall(context);
 
     if (gLayout.phaseOwnedByPatch) {
         AcquireSRWLockExclusive(&gPhaseLock);
@@ -574,35 +649,69 @@ __declspec(naked) int __cdecl LegacyPhaseBridge() {
     }
 }
 
+constexpr int kGenericPresentationKind = 0xFF;
+
 int __cdecl SuperYieldWithContext(uintptr_t caller, uintptr_t context) {
     // The wrapper repeats this call while it returns zero. Merely returning
     // zero for an unknown wait would remove the native completion test and
     // keep the wrapper pumping forever. Preserve that test and its timer ABI.
+    HangWatchdogTick();
     const int kind = KnownWaitCallerKind(caller);
-    if (!gSuperS || kind < 0) return NativeStageCall(context);
-#ifndef XA66_TEST
-    if (kind >= static_cast<int>(AnimationKind::Count) || !gFeatureSettings.animationKinds[kind])
+    if (!gSuperS || kind < 0) {
+        TraceSuperDecision(caller, kind, -1, gSuperS ? 0 : 1,
+            gSuperS ? L"native:unknown" : L"native:disabled");
         return NativeStageCall(context);
-    BYTE camp = 0xFF;
-    if (!gLayout.phase || !ReadBytes(gLayout.phase, &camp, sizeof(camp))) return NativeStageCall(context);
-    if (camp >= 3 || !gFeatureSettings.animationCamps[camp]) return NativeStageCall(context);
+    }
+#ifndef XA66_TEST
+    if (!SuperWaitKindAllowed(kind)) {
+        TraceSuperDecision(caller, kind, -1, 2, L"native:kind");
+        return NativeStageCall(context);
+    }
+    BYTE rawCamp = 0xFF;
+    if (!gLayout.phase || !ReadBytes(gLayout.phase, &rawCamp, sizeof(rawCamp))) {
+        TraceSuperDecision(caller, kind, -1, 3, L"native:phase");
+        return NativeStageCall(context);
+    }
+    const int camp = EffectivePhaseIndex(rawCamp);
+    TracePhaseOnce(rawCamp, camp);
+    if (camp < 0 || !SuperCampAllowed(static_cast<BYTE>(camp))) {
+        TraceSuperDecision(caller, kind, camp, 4, L"native:camp");
+        return NativeStageCall(context);
+    }
+#else
+    const int camp = -1;
 #endif
-    if (gSuperBusy) return 1;
+    if (InterlockedCompareExchange(&gSuperBusy, 1, 0) != 0) {
+        TraceSuperDecision(caller, kind, camp, 5, L"skip:busy");
+        return 1;
+    }
     // One clock sample is enough for the throttle.  The previous code took a
     // second QPC sample after pumping; that doubled the cost of this hot
     // presentation path and could make a long pump appear to have no
     // throttle interval at all.
     const ULONGLONG now = SuperClock();
-    if (gSuperScheduled && now >= gSuperLast && now - gSuperLast < 4000) return 1;
-    gSuperBusy = true;
+    if (gSuperScheduled && now >= gSuperLast && now - gSuperLast < 4000) {
+        InterlockedExchange(&gSuperBusy, 0);
+        TraceSuperDecision(caller, kind, camp, 6, L"skip:throttled");
+        return 1;
+    }
+    TraceSuperDecision(caller, kind, camp, 7, L"skip");
     // Keep the native wrapper's completion check and give the window one small
     // scheduling opportunity. This skips intermediate attack frames without
     // starving resource, BUFF and repaint callbacks.
-    SuperSleep(0);
-    SuperPump();
+    __try {
+        SuperSleep(0);
+        // Generic 0xFF comes from the unclassified 6.4 callers spread over
+        // AI, attack, strategy and menu code. Pumping window messages there
+        // lets repeated clicks re-enter game logic from deep frames, so this
+        // path only yields the CPU. The six known animation kinds keep their
+        // established Sleep(0) + single pump behavior.
+        if (kind != kGenericPresentationKind) SuperPump();
+    } __finally {
+        InterlockedExchange(&gSuperBusy, 0);
+    }
     gSuperLast = now;
     gSuperScheduled = true;
-    gSuperBusy = false;
     return 1;
 }
 
@@ -752,14 +861,30 @@ bool InitializeSites(bool resolveLayout, uintptr_t virtualBase = 0,
         }
 #endif
         gLayout = layout;
+        bool siteLengthOkay = true;
         for (size_t i = 0; i < EngineSiteCount; ++i) {
             gSites[i].address = layout.sites[i];
+            gSites[i].length = layout.siteLength[i];
+            if (gSites[i].length > sizeof(gSites[i].original)) siteLengthOkay = false;
             memcpy(gSites[i].original, layout.siteOriginal[i], sizeof(gSites[i].original));
-            gSites[i].available = layout.sites[i] != 0 && (layout.capabilities & gSites[i].capability) != 0;
+            gSites[i].available = layout.sites[i] != 0 && gSites[i].length != 0 &&
+                (layout.capabilities & gSites[i].capability) != 0;
+        }
+        if (!siteLengthOkay) {
+            SetError(L"加速站点长度超出提交缓冲，未提交加速钩子。");
+            return false;
         }
         gSites[kNativeRouteSite].address = layout.nativeSuper;
         gSites[kNativeRouteSite].available = layout.nativeSuper != 0 &&
             (layout.capabilities & CapabilityNativeSuper) != 0;
+        // The notice hooks own the system prompts that bypass the 0x42D5B0
+        // dialogue router (scene name, obtained items, chapter title). This
+        // mirrors the 1.2.x wiring; preparation never writes game bytes.
+#ifndef XA66_TEST
+        if (layout.profile != EngineProfileId::Ccz64 &&
+            !PrepareNoticePresentation(gLayout, gGameBase, virtualBase) && gRuntimeLog)
+            gRuntimeLog(L"notice-ready", L"prepared=0 native=1");
+#endif
     }
     const bool versionSelected = gLayout.plan.status == EnginePlanStatus::VersionSelected;
     HMODULE kernel = GetModuleHandleW(L"kernel32.dll");
@@ -774,18 +899,63 @@ bool InitializeSites(bool resolveLayout, uintptr_t virtualBase = 0,
     if (!gRealSleep) { SetError(L"\u65e0\u6cd5\u83b7\u53d6\u7cfb\u7edf Sleep \u51fd\u6570\u3002"); return false; }
     const BYTE shiftContext[] = {0x83, 0xF8, 0x10, 0x75, 0x0F};
     const BYTE branchTail[] = {0x07};
+    // 6.4 folds the wait branch into the eight-byte wait call, so the trailing
+    // short-jump displacement lives directly behind it at 0x42C4F0.
+    const bool waitFolded = gLayout.profile == EngineProfileId::Ccz64 ||
+        gLayout.profile == EngineProfileId::Ccz65;
+    const uintptr_t branchTailAddress = waitFolded ?
+        gSites[SiteWaitCall].address + 8 : gSites[SiteWaitBranch].address + 1;
     if (!resolveLayout && (!MatchBytes(gSites[SiteInputModifier].address - 2, shiftContext, sizeof(shiftContext)) ||
-        !MatchBytes(gSites[SiteWaitBranch].address + 1, branchTail, sizeof(branchTail)))) {
+        !MatchBytes(branchTailAddress, branchTail, sizeof(branchTail)))) {
         SetError(L"\u8f93\u5165\u6216\u7b49\u5f85\u6307\u4ee4\u5df2\u88ab\u5176\u4ed6\u8865\u4e01\u6539\u53d8\uff0c\u5df2\u505c\u6b62\u52a0\u901f\u4fee\u6539\u3002");
         return false;
     }
     if (gSites[SiteWaitCall].available) {
-        if (!versionSelected && CallTarget(gSites[SiteWaitCall].address) != gLayout.nativeStage) {
+        // 1.7.2: 6.5 applies S as an eight-byte in-place block, so the site is
+        // judged by instruction shape instead of the CALL target.  A drifted
+        // target only warns; a broken shape still disables the site.
+        const uintptr_t waitAddress = gSites[SiteWaitCall].address;
+        BYTE waitShape[8] = {};
+        const bool shaped = ReadBytes(waitAddress, waitShape, sizeof(waitShape)) &&
+            waitShape[0] == 0xE8 && waitShape[5] == 0x85 && waitShape[6] == 0xC0 &&
+            waitShape[7] == 0x75;
+        BYTE landing[2] = {};
+        const bool landingOk = ReadBytes(waitAddress + 8, landing, 1) && landing[0] == 0x07 &&
+            ReadBytes(waitAddress + 0x10, landing, sizeof(landing)) &&
+            landing[0] == 0x5D && landing[1] == 0xC3;
+        const uintptr_t liveTarget = shaped ? CallTarget(waitAddress) : 0;
+        if (gLayout.profile == EngineProfileId::Ccz65) {
+            if (shaped && landingOk) {
+                gLayout.waitCallTarget = liveTarget ? liveTarget : gLayout.nativeStage;
+                if (liveTarget && liveTarget != gLayout.nativeStage && gRuntimeLog) {
+                    wchar_t line[160] = {};
+                    swprintf_s(line, L"addr=%08X live=%08X expected=%08X action=nop",
+                        static_cast<unsigned>(waitAddress), static_cast<unsigned>(liveTarget),
+                        static_cast<unsigned>(gLayout.nativeStage));
+                    gRuntimeLog(L"wait-target", line);
+                }
+                ReadBytes(waitAddress, gSites[SiteWaitCall].original,
+                    gSites[SiteWaitCall].length);
+            } else {
+                if (gRuntimeLog) {
+                    wchar_t line[200] = {};
+                    swprintf_s(line, L"addr=%08X shape=%02X%02X%02X%02X%02X%02X%02X%02X landing=%02X action=disable",
+                        static_cast<unsigned>(waitAddress), waitShape[0], waitShape[1], waitShape[2],
+                        waitShape[3], waitShape[4], waitShape[5], waitShape[6], waitShape[7],
+                        static_cast<unsigned>(landing[0]));
+                    gRuntimeLog(L"wait-shape", line);
+                }
+                gSites[SiteWaitCall].available = false;
+            }
+        } else if (!versionSelected && liveTarget != gLayout.nativeStage) {
             SetSiteMismatch(L"公共等待调用目标无效，已停用阶段和超级 S", gSites[SiteWaitCall],
                 gSites[SiteWaitCall].original);
             gSites[SiteWaitCall].available = false;
-        } else ReadBytes(gSites[SiteWaitCall].address, gSites[SiteWaitCall].original,
-            gSites[SiteWaitCall].length);
+        } else {
+            gLayout.waitCallTarget = liveTarget ? liveTarget : gLayout.nativeStage;
+            ReadBytes(waitAddress, gSites[SiteWaitCall].original,
+                gSites[SiteWaitCall].length);
+        }
     }
     if (gSites[SiteRWait].available) {
         if (!versionSelected && CallTarget(gSites[SiteRWait].address) != gLayout.waitWrapper) {
@@ -843,7 +1013,8 @@ bool InitializeSites(bool resolveLayout, uintptr_t virtualBase = 0,
         // 6.4 has no native phase table. Its parameters and counters belong
         // to the proxy, so only the wait CALL participates in the byte journal.
         gPhaseDataAvailable = true;
-    } else if ((gLayout.capabilities & CapabilityPhase) && gLayout.phaseTable && gLayout.phaseCounter &&
+    } else if (gLayout.phaseTable && gLayout.phaseCounter && gLayout.phase && gLayout.speed &&
+        gLayout.sleep && gLayout.nativeStage &&
         ReadBytes(gLayout.phaseTable, gPhaseOriginal, 4)) {
         memcpy(gPhaseCurrent, gPhaseOriginal, 3);
         gPhaseDataAvailable = true;
@@ -862,10 +1033,38 @@ bool InitializeSites(bool resolveLayout, uintptr_t virtualBase = 0,
     AcquireSRWLockExclusive(&gPhaseLock);
     gPhase = {};
     ReleaseSRWLockExclusive(&gPhaseLock);
-    gSuperBusy = gSuperScheduled = false;
+    InterlockedExchange(&gSuperBusy, 0);
+    gSuperScheduled = false;
     gSuperLast = 0;
     gPhaseInstalled = false;
+    // 6.4 only: capture the legacy compatibility ranges (upstream
+    // optimization()/routine() sites) before any settings are applied.  A
+    // failure disables those switches but keeps the acceleration sites usable.
+    if (gLayout.profile == EngineProfileId::Ccz64) {
+        if (!Legacy64Initialize() && gRuntimeLog) gRuntimeLog(L"legacy-init", Legacy64Error());
+    } else if (gLayout.profile == EngineProfileId::Ccz65 ||
+               gLayout.profile == EngineProfileId::Ccz66) {
+        if (!LegacySwitchesInitialize() && gRuntimeLog)
+            gRuntimeLog(L"legacy-init", LegacySwitchesError());
+    }
+    if (gRuntimeLog) {
+        wchar_t waitLine[256] = {};
+        swprintf_s(waitLine,
+            L"profile=%d site=%08X len=%u target=%08X native=%08X capS=%d capPhase=%d phase=%08X phaseTable=%08X callers=%u",
+            static_cast<int>(gLayout.profile),
+            static_cast<unsigned>(gSites[SiteWaitCall].address),
+            static_cast<unsigned>(gSites[SiteWaitCall].length),
+            static_cast<unsigned>(gLayout.waitCallTarget),
+            static_cast<unsigned>(gLayout.nativeStage),
+            (gLayout.capabilities & CapabilitySuperS) ? 1 : 0,
+            (gLayout.capabilities & CapabilityPhase) ? 1 : 0,
+            static_cast<unsigned>(gLayout.phase),
+            static_cast<unsigned>(gLayout.phaseTable),
+            static_cast<unsigned>(gLayout.waitCallerCount));
+        gRuntimeLog(L"wait-layout", waitLine);
+    }
     gInitialized = true;
+    StartHangWatchdog();
     return true;
 }
 
@@ -902,6 +1101,87 @@ bool ApplyBytes(const BYTE desired[kSiteCount][8]) {
 }
 }
 
+// Shared IO surface for the legacy (6.4) byte-patch module.  Both wrappers use
+// the same runtime memory validation and page-protection handling as the
+// acceleration sites.
+bool EngineReadRange(uintptr_t address, void* buffer, size_t length) {
+    if (!buffer || !length) return false;
+    return ReadBytes(address, buffer, length);
+}
+
+bool EngineWriteProtectedRange(uintptr_t address, const void* bytes, size_t length, bool executable) {
+    if (!bytes || !length) return false;
+    return WriteProtectedBytes(address, static_cast<const BYTE*>(bytes), length, executable);
+}
+
+bool EngineLegacyOptDefaults(int& healthBar, int& merit) {
+    const EngineProfileId profile = gInitialized ? gLayout.profile : CompiledEngineProfile();
+    if (profile == EngineProfileId::Ccz64) return Legacy64ReadEngineOptDefaults(healthBar, merit);
+    return LegacySwitchesReadEngineOptDefaults(healthBar, merit);
+}
+
+void SetRuntimeLog(void (*log)(const wchar_t*, const std::wstring&)) {
+    gRuntimeLog = log;
+}
+
+int EffectivePhaseIndexForProfileScene(BYTE rawPhase, unsigned profile, bool battleScene) {
+    if (profile == static_cast<unsigned>(EngineProfileId::Ccz64)) {
+        // 6.4 keeps a single phase byte for every scene. Outside battle it
+        // may hold menu/map leftovers, so only the battle scene may be
+        // aliased; otherwise the proxy would intercept unrelated waits.
+        if (!battleScene) return -1;
+        if (rawPhase == 3) return 2;      // 仅战斗中的敌军阶段别名
+        return rawPhase < 3 ? rawPhase : -1;
+    }
+    return rawPhase < 3 ? rawPhase : -1;
+}
+
+bool BattleSceneConfirmed() {
+    if (gLayout.profile != EngineProfileId::Ccz64) return true;
+    if (!gLayout.sceneState) return true; // 场景地址未解析时保留旧行为
+    BYTE scene = 0xFF;
+    return ReadBytes(gLayout.sceneState, &scene, sizeof(scene)) && scene == 3;
+}
+
+int EffectivePhaseIndexForProfile(BYTE rawPhase, unsigned profile) {
+    // Scene-agnostic view kept for diagnostics and the existing test hook.
+    return EffectivePhaseIndexForProfileScene(rawPhase, profile, true);
+}
+
+int EffectivePhaseIndex(BYTE rawPhase) {
+    return EffectivePhaseIndexForProfileScene(
+        rawPhase, static_cast<unsigned>(gLayout.profile), BattleSceneConfirmed());
+}
+
+bool SuperWaitKindAllowed(int kind) {
+    if (kind == 0xFF) {
+        for (bool enabled : gFeatureSettings.animationKinds) if (enabled) return true;
+        return false;
+    }
+    return kind >= 0 && kind < static_cast<int>(AnimationKind::Count) &&
+        gFeatureSettings.animationKinds[kind];
+}
+
+bool SuperCampAllowed(BYTE camp) {
+    return camp < 3 && gFeatureSettings.animationCamps[camp];
+}
+
+int EngineTestEffectivePhaseIndex(BYTE rawPhase, unsigned profile) {
+    return EffectivePhaseIndexForProfile(rawPhase, profile);
+}
+
+int EngineTestEffectivePhaseIndexScene(BYTE rawPhase, unsigned profile, bool battleScene) {
+    return EffectivePhaseIndexForProfileScene(rawPhase, profile, battleScene);
+}
+
+bool EngineTestSuperWaitKindAllowed(int kind) {
+    return SuperWaitKindAllowed(kind);
+}
+
+bool EngineTestSuperCampAllowed(BYTE camp) {
+    return SuperCampAllowed(camp);
+}
+
 int StageDelay(int value, int& counter) {
     if (value > 50) return value - 50;
     ++counter;
@@ -917,12 +1197,21 @@ bool InitializeEngine(bool allowVersionFallback) {
 
 int CurrentGamePhase() {
     BYTE phase = 0;
-    return gInitialized && gLayout.phase && ReadBytes(gLayout.phase, &phase, sizeof(phase)) && phase < 3 ? phase : -1;
+    if (!gInitialized || !gLayout.phase || !ReadBytes(gLayout.phase, &phase, sizeof(phase)))
+        return -1;
+    const int mapped = EffectivePhaseIndex(phase);
+    TracePhaseOnce(phase, mapped);
+    return mapped;
 }
 
 bool ApplyEngineState(const Settings& settings) {
     if (!gInitialized) return false;
+    // 6.4 no longer installs the wait bridges, so the settings commit doubles
+    // as a liveness beat for the hang watchdog.
+    HangWatchdogTick(gMainWindow);
     gError[0] = 0;
+    gPhaseSettingsBits.store((settings.phaseEnabled ? 1u : 0u) |
+        (settings.superEnabled ? 2u : 0u), std::memory_order_relaxed);
     if (settings.superEnabled && settings.phaseEnabled) {
         SetError(L"\u8d85\u7ea7\u52a0\u901f\u4e0e\u9636\u6bb5\u52a0\u901f\u4e0d\u80fd\u540c\u65f6\u5f00\u542f\u3002");
         return false;
@@ -933,6 +1222,7 @@ bool ApplyEngineState(const Settings& settings) {
             return false;
         }
     }
+    const bool is64 = gLayout.profile == EngineProfileId::Ccz64;
     BYTE desired[kSiteCount][8] = {};
     for (size_t i = 0; i < kSiteCount; ++i) memcpy(desired[i], gSites[i].original, gSites[i].length);
     bool nativeRouteInstalled = false;
@@ -940,15 +1230,23 @@ bool ApplyEngineState(const Settings& settings) {
         reinterpret_cast<uintptr_t>(At(gSites[kNativeRouteSite].address))))
         nativeRouteInstalled = true;
     bool superSInstalled = false;
-    bool phaseUnavailable = settings.phaseEnabled && !gPhaseDataAvailable;
+    // 6.4 keeps the phase/timer state upstream-style: injected code at
+    // 0x4750DB plus the value table, never the proxy's gPhase counters.
+    bool phaseUnavailable = settings.phaseEnabled &&
+        !(is64 ? Legacy64StageAvailable() : gPhaseDataAvailable);
     const bool dialogReady = gSites[SiteDialog].available &&
-        (!gLayout.dialog3Applicable || gSites[SiteDialog3].available) &&
-        gSites[SiteDialogDisplay].available;
-    const bool mapReady = gSites[SiteMapText].available && gSites[SiteDialogDisplay].available;
-    const bool delayReady = gSites[SiteDelay].available && gSites[SiteExtraDelay].available;
+        (is64 || ((!gLayout.dialog3Applicable || gSites[SiteDialog3].available) &&
+            gSites[SiteDialogDisplay].available));
+    const bool mapReady = gSites[SiteMapText].available &&
+        (is64 || gSites[SiteDialogDisplay].available);
+    const bool delayReady = gSites[SiteDelay].available && (is64 || gSites[SiteExtraDelay].available);
     const bool rReady = gSites[SiteRWait].available;
-    const bool sReady = gSites[SiteWaitCall].available && gSites[SiteExtendedDisplay].available &&
-        (gLayout.capabilities & CapabilitySuperS) != 0;
+    // 6.4/6.5 apply S as an in-place block: no caller whitelist, no extended
+    // display hook and no capability bit is required.  6.6 keeps the bridge.
+    const bool sReady = gSites[SiteWaitCall].available &&
+        (is64 || gLayout.profile == EngineProfileId::Ccz65 ||
+            (gSites[SiteExtendedDisplay].available &&
+                (gLayout.capabilities & CapabilitySuperS) != 0));
     if (settings.superEnabled) {
         if (settings.superFlags[0] && dialogReady) {
             memcpy(desired[SiteDialog], gLayout.siteEnabled[SiteDialog], gSites[SiteDialog].length);
@@ -969,7 +1267,27 @@ bool ApplyEngineState(const Settings& settings) {
         if (settings.superFlags[3] && rReady)
             memset(desired[SiteRWait], 0x90, gSites[SiteRWait].length);
         if (settings.superFlags[4] && sReady) {
-            if (
+            if (is64) {
+                // Upstream writes the eight-byte NOP block in place; no bridge
+                // and no extended-display hook are involved.
+                memcpy(desired[SiteWaitCall], gLayout.siteEnabled[SiteWaitCall],
+                    gSites[SiteWaitCall].length);
+                superSInstalled = true;
+            } else if (gLayout.profile == EngineProfileId::Ccz65) {
+                // Same eight-byte block as 6.4, split across two disjoint sites:
+                // seven NOPs here and the branch site's EB 07 at 0x42C4EF.
+                memcpy(desired[SiteWaitCall], gLayout.siteEnabled[SiteWaitCall],
+                    gSites[SiteWaitCall].length);
+                if (gSites[SiteWaitBranch].available) {
+                    memcpy(desired[SiteWaitBranch], gLayout.siteEnabled[SiteWaitBranch],
+                        gSites[SiteWaitBranch].length);
+                }
+                superSInstalled = true;
+                if (gSites[SiteExtendedDisplay].available) {
+                    desired[SiteExtendedDisplay][0] = 0xEB;
+                    desired[SiteExtendedDisplay][1] = gLayout.siteEnabled[SiteExtendedDisplay][1];
+                }
+            } else if (
                 SuperCallBytes(desired[SiteWaitCall],
                 reinterpret_cast<uintptr_t>(At(gSites[SiteWaitCall].address)))) {
                 superSInstalled = true;
@@ -977,23 +1295,74 @@ bool ApplyEngineState(const Settings& settings) {
                 desired[SiteExtendedDisplay][1] = gLayout.siteEnabled[SiteExtendedDisplay][1];
             }
         }
+        // 6.4 range preview: each of its two frames waits four ticks. Dropping
+        // the count to zero keeps the count-based loop native; it returns at
+        // once instead of spinning, so the wait bridge is not involved.
+        if (!is64 && settings.superFlags[4] && gSites[SitePreviewTick].available)
+            memcpy(desired[SitePreviewTick], gLayout.siteEnabled[SitePreviewTick],
+                gSites[SitePreviewTick].length);
     }
     bool phaseInstalled = false;
-    if (settings.phaseEnabled && gPhaseDataAvailable && gSites[SiteWaitCall].available) {
-        if (!PhaseCallBytes(desired[SiteWaitCall],
-            reinterpret_cast<uintptr_t>(At(gSites[SiteWaitCall].address)))) {
-            phaseUnavailable = true;
-            SetErrorIfEmpty(L"阶段加速跳板无法安装，已停用阶段加速。请检查游戏模块与补丁 DLL 的地址距离。");
-        } else {
-            phaseInstalled = true;
+    if (settings.phaseEnabled && gSites[SiteWaitCall].available) {
+        if (is64) {
+            if (!Legacy64StageAvailable()) {
+                phaseUnavailable = true;
+                SetErrorIfEmpty(L"阶段加速旧版兼容范围无法定位，已停用阶段加速。");
+            } else {
+                // Upstream rewrites only the call displacement at 0x42C4E9 and
+                // leaves the E8 opcode and the check/jump tail untouched.
+                const uintptr_t redirect = 0x4750DB - (gSites[SiteWaitCall].address + 5);
+                desired[SiteWaitCall][0] = 0xE8;
+                for (int byte = 0; byte < 4; ++byte)
+                    desired[SiteWaitCall][1 + byte] =
+                        static_cast<BYTE>((redirect >> (8 * byte)) & 0xFF);
+                phaseInstalled = true;
+            }
+        } else if (gPhaseDataAvailable) {
+            if (!PhaseCallBytes(desired[SiteWaitCall],
+                reinterpret_cast<uintptr_t>(At(gSites[SiteWaitCall].address)))) {
+                phaseUnavailable = true;
+                SetErrorIfEmpty(L"阶段加速跳板无法安装，已停用阶段加速。请检查游戏模块与补丁 DLL 的地址距离。");
+            } else {
+                phaseInstalled = true;
+            }
         }
     }
-    if (gSites[SiteInputModifier].available)
-        desired[SiteInputModifier][0] = settings.shiftKey ? 0x10 : 0x11;
+    if (gSites[SiteInputModifier].available) {
+        // 6.4 never writes a restore byte when the switch is off (upstream
+        // quirk), so the original byte simply stays in place.
+        if (!is64 || settings.shiftKey)
+            desired[SiteInputModifier][0] = settings.shiftKey ? 0x10 : 0x11;
+    }
+    // 6.4 legacy compatibility: stage values/code plus the 19+2+13 upstream
+    // switches, applied as one transaction ahead of the acceleration sites so
+    // the injected code exists before the call is redirected.  With every
+    // legacy switch off the module is only run once more to write the native
+    // bytes back, which keeps "all off" byte-identical to the untouched engine.
+    const bool is65or66 = gLayout.profile == EngineProfileId::Ccz65 ||
+        gLayout.profile == EngineProfileId::Ccz66;
+    bool anyOptRou = false;
+    for (bool value : settings.optCheck) anyOptRou = anyOptRou || value;
+    for (bool value : settings.rouCheck) anyOptRou = anyOptRou || value;
+    // 6.4 also owns the stage code; 6.5/6.6 hand the phase to the engine sites.
+    const bool anyLegacySwitch = is64 ? (anyOptRou || settings.phaseEnabled) : anyOptRou;
+    if (is64 && (anyLegacySwitch || gLegacyApplied)) {
+        const bool applied = Legacy64ApplyAll(settings);
+        if (applied) gLegacyApplied = anyLegacySwitch;
+        // A skipped range or a relocated 集气 layout is a non-fatal warning:
+        // the message surfaces once without discarding the applied settings.
+        if (!gError[0] && Legacy64Error()[0]) SetError(Legacy64Error());
+    } else if (is65or66 && (anyOptRou || gLegacyApplied)) {
+        const bool applied = LegacySwitchesApply(settings);
+        if (applied) gLegacyApplied = anyOptRou;
+        if (!gError[0] && LegacySwitchesError()[0]) SetError(LegacySwitchesError());
+    }
 
     BYTE oldPhase[4] = {};
     BYTE newPhase[4] = {};
     const bool phaseWrite = settings.phaseEnabled && phaseInstalled;
+    if (settings.phaseEnabled && !gSites[SiteWaitCall].available)
+        SetErrorIfEmpty(L"阶段加速等待站点不可用，已停用阶段加速。");
     if (phaseUnavailable) SetErrorIfEmpty(L"阶段加速原生阶段表无法定位，已停用阶段加速。");
     const bool nativePhaseData = gPhaseDataAvailable && !gLayout.phaseOwnedByPatch;
     if (nativePhaseData) {
@@ -1027,6 +1396,9 @@ bool ApplyEngineState(const Settings& settings) {
     BYTE previous[kSiteCount][8] = {};
     for (size_t i = 0; i < kSiteCount; ++i) memcpy(previous[i], gSites[i].current, gSites[i].length);
     if (!ApplyBytes(desired)) {
+        // Keep the legacy switch ranges in step with the site rollback.
+        if (is64) Legacy64UndoLastApply();
+        else if (is65or66) LegacySwitchesUndoLastApply();
         if (phaseChanged && WriteMemory(gLayout.phaseTable, oldPhase, sizeof(oldPhase)))
             JournalExpected(gPhaseJournal, oldPhase);
         if (gNativeDataAvailable && WriteMemory(gLayout.nativeSuperBusy, &oldNativeBusy, 1))
@@ -1039,6 +1411,8 @@ bool ApplyEngineState(const Settings& settings) {
         if (!WriteMemory(gLayout.nativeSuperState, &state, 1) ||
             !WriteMemory(gLayout.nativeSuperBusy, &unlocked, 1)) {
             ApplyBytes(previous);
+            if (is64) Legacy64UndoLastApply();
+            else if (is65or66) LegacySwitchesUndoLastApply();
             if (phaseChanged && WriteMemory(gLayout.phaseTable, oldPhase, sizeof(oldPhase)))
                 JournalExpected(gPhaseJournal, oldPhase);
             if (WriteMemory(gLayout.nativeSuperState, &oldNativeState, 1))
@@ -1079,14 +1453,59 @@ bool ApplyEngineState(const Settings& settings) {
         gPhase.values[phase] = settings.phase[phase];
     }
     ReleaseSRWLockExclusive(&gPhaseLock);
+    static std::atomic<bool> phaseStateLogged{false};
+    if (settings.phaseEnabled && !phaseStateLogged.exchange(true) && gRuntimeLog) {
+        wchar_t detail[220] = {};
+        swprintf_s(detail, L"enabled=1 installed=%d available=%d unavailable=%d",
+            phaseInstalled ? 1 : 0, gPhaseDataAvailable ? 1 : 0, phaseUnavailable ? 1 : 0);
+        gRuntimeLog(L"phase-state", detail);
+    }
+    // Scene names, obtained items and chapter titles bypass the 0x42D5B0
+    // dialogue router, so only the notice hooks can omit them. A configure
+    // failure (busy game thread or foreign edit) is non-fatal: the
+    // acceleration state stays applied and the next change retries.
+#ifndef XA66_TEST
+    // 6.4 does not own the system-prompt hooks: the upstream patch only turns
+    // the dialogue router into a return, so the notice layer stays untouched.
+    const bool nextNotice = !is64 && settings.superEnabled && settings.superFlags[0];
+    if (!is64) {
+        if (!ConfigureNoticePresentation(nextNotice, false)) {
+            static std::atomic<bool> noticeFailureLogged{false};
+            if (!noticeFailureLogged.exchange(true) && gRuntimeLog)
+                gRuntimeLog(L"notice-pending", nextNotice ? L"enable=1" : L"enable=0");
+        } else {
+            static std::atomic<bool> noticeReadyLogged{false};
+            if (!noticeReadyLogged.exchange(true) && gRuntimeLog) {
+                wchar_t detail[96] = {};
+                swprintf_s(detail, L"installed=%d cancelDialog=%d", nextNotice ? 1 : 0, nextNotice ? 1 : 0);
+                gRuntimeLog(L"notice-ready", detail);
+            }
+        }
+    }
+#endif
     return true;
 }
 
 void RestoreEngine() {
     if (!gInitialized) return;
     SetError(L"");
+    // Notice hooks must be removed before their target bytes are restored,
+    // otherwise a stale jump could point at a partially restored prologue.
+#ifndef XA66_TEST
+    if (gLayout.profile != EngineProfileId::Ccz64 && !RestoreNoticePresentation() && gRuntimeLog) {
+        wchar_t detail[96] = {};
+        swprintf_s(detail, L"recovery=%d", NoticePresentationRecoveryPending() ? 1 : 0);
+        gRuntimeLog(L"notice-restore", detail);
+    }
+#endif
     bool restored = RestoreSiteJournals();
     if (!restored) return;
+    // Acceleration sites are back to their native bytes first, then the legacy
+    // 6.4 ranges (injected code, value tables) are restored.
+    if (gLayout.profile == EngineProfileId::Ccz64) Legacy64Restore();
+    else if (gLayout.profile == EngineProfileId::Ccz65 ||
+             gLayout.profile == EngineProfileId::Ccz66) LegacySwitchesRestore();
+    gLegacyApplied = false;
     // The first three phase bytes are settings owned by this patch; the fourth
     // is the game's live counter. Native state/busy are also live game fields.
     // Restore their snapshots without treating normal game updates as conflicts.
@@ -1098,6 +1517,7 @@ void RestoreEngine() {
         L"运行时恢复失败：无法恢复原生加速忙标志。", 0) && restored;
     if (restored && gPhaseDataAvailable) memcpy(gPhaseCurrent, gPhaseOriginal, 3);
     gPhaseInstalled = false;
+    StopHangWatchdog();
     if (restored) {
         AcquireSRWLockExclusive(&gPhaseLock);
         gPhase = {};
@@ -1142,12 +1562,12 @@ bool EngineTestOwnedPhaseState(int phase, int& value, int& counter) {
 }
 void EngineTestFailWrite(int index) { gFailWrite = index; gWriteCount = 0; }
 int EngineTestSuperCaller(uintptr_t caller) { return SuperYieldWithContext(caller, 0); }
-void EngineTestSuperWhitelist(uintptr_t caller) {
+void EngineTestSuperWhitelist(uintptr_t caller, int kind) {
     for (bool& value : gFeatureSettings.animationCamps) value = true;
     for (bool& value : gFeatureSettings.animationKinds) value = true;
     gLayout.waitCallerCount = caller ? 1 : 0;
     gLayout.waitCallers[0] = caller;
-    gLayout.waitKinds[0] = static_cast<unsigned char>(AnimationKind::Physical);
+    gLayout.waitKinds[0] = static_cast<unsigned char>(kind);
     gSuperS = caller != 0;
 }
 void EngineTestSuperCallbacks(ULONGLONG (WINAPI* clock)(), void (WINAPI* sleep)(DWORD),
@@ -1155,7 +1575,8 @@ void EngineTestSuperCallbacks(ULONGLONG (WINAPI* clock)(), void (WINAPI* sleep)(
     gTestSuperClock = clock;
     gTestSuperSleep = sleep;
     gTestSuperPump = pump;
-    gSuperBusy = gSuperScheduled = false;
+    InterlockedExchange(&gSuperBusy, 0);
+    gSuperScheduled = false;
     gSuperLast = 0;
 }
 // Exercise the actual assembly bridge with functions that require an ECX

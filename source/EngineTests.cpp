@@ -2,11 +2,17 @@
 #include <stdio.h>
 #include <string.h>
 
+#include "Features.h"
+
 int EngineTestTimerABI(bool usesThis, uintptr_t stage, uintptr_t deadline, uintptr_t context, bool fallback);
 int EngineTestSuperWaitABI(bool usesThis, uintptr_t stage, uintptr_t context, uintptr_t caller,
     bool enabled, bool known, int& polls);
 int EngineTestSuperCaller(uintptr_t caller);
-void EngineTestSuperWhitelist(uintptr_t caller);
+int EngineTestEffectivePhaseIndex(BYTE rawPhase, unsigned profile);
+int EngineTestEffectivePhaseIndexScene(BYTE rawPhase, unsigned profile, bool battleScene);
+bool EngineTestSuperWaitKindAllowed(int kind);
+bool EngineTestSuperCampAllowed(BYTE camp);
+void EngineTestSuperWhitelist(uintptr_t caller, int kind);
 void EngineTestSuperCallbacks(ULONGLONG (WINAPI* clock)(), void (WINAPI* sleep)(DWORD),
     bool (__cdecl* pump)());
 bool EngineTestWriteCode(uintptr_t address, const BYTE* bytes, size_t length);
@@ -211,7 +217,7 @@ int main() {
     bool zeroAlways = true;
     for (int i = 0; i < 200; ++i) zeroAlways = zeroAlways && StageDelay(0, counterForZero) == 0;
     Check(zeroAlways, "phase value zero never sleeps for one millisecond");
-    EngineTestSuperWhitelist(0x12345678);
+    EngineTestSuperWhitelist(0x12345678, static_cast<int>(AnimationKind::Physical));
     EngineTestSuperCallbacks(TestClock, TestSleep, TestPump);
     Check(EngineTestSuperCaller(0x12345678) == 1 && sleepCalls == 1 && pumpCalls == 1 && recursiveResult,
         "known S presentation wait yields once and recursion completes without looping");
@@ -223,6 +229,61 @@ int main() {
     Check(EngineTestSuperCaller(0x12345678) == 1 && sleepCalls == 2 && pumpCalls == 2,
         "known long-running presentation receives another bounded yield after four milliseconds");
     Check(clockCalls == 3, "long-running S presentation wait keeps one clock sample");
+
+    // Generic 6.4 presentation waits must never dispatch window messages from
+    // deep AI/animation frames; known animation kinds keep their single pump.
+    EngineTestSuperWhitelist(0x12345678, 0xFF);
+    EngineTestSuperCallbacks(TestClock, TestSleep, TestPump);
+    sleepCalls = pumpCalls = 0;
+    testClock += 4000;
+    Check(EngineTestSuperCaller(0x12345678) == 1 && sleepCalls == 1 && pumpCalls == 0,
+        "generic presentation wait only yields the CPU without pumping messages");
+    EngineTestSuperWhitelist(0x12345678, static_cast<int>(AnimationKind::Physical));
+    EngineTestSuperCallbacks(TestClock, TestSleep, TestPump);
+    sleepCalls = pumpCalls = 0;
+    testClock += 4000;
+    Check(EngineTestSuperCaller(0x12345678) == 1 && sleepCalls == 1 && pumpCalls == 1,
+        "known animation kind still pumps exactly one message after a generic wait");
+
+    Check(EngineTestEffectivePhaseIndex(3, 64) == 2 && EngineTestEffectivePhaseIndex(4, 64) == -1,
+        "scene-agnostic 6.4 mapping follows the in-battle table");
+    Check(EngineTestEffectivePhaseIndexScene(0, 64, true) == 0 &&
+        EngineTestEffectivePhaseIndexScene(1, 64, true) == 1 &&
+        EngineTestEffectivePhaseIndexScene(2, 64, true) == 2 &&
+        EngineTestEffectivePhaseIndexScene(3, 64, true) == 2 &&
+        EngineTestEffectivePhaseIndexScene(4, 64, true) == -1,
+        "6.4 maps only the in-battle phase 3 to the enemy index");
+    Check(EngineTestEffectivePhaseIndexScene(0, 64, false) == -1 &&
+        EngineTestEffectivePhaseIndexScene(2, 64, false) == -1 &&
+        EngineTestEffectivePhaseIndexScene(3, 64, false) == -1,
+        "6.4 rejects every phase outside the battle scene");
+    Check(EngineTestEffectivePhaseIndexScene(0, 65, true) == 0 &&
+        EngineTestEffectivePhaseIndexScene(0, 65, false) == 0 &&
+        EngineTestEffectivePhaseIndexScene(2, 66, true) == 2 &&
+        EngineTestEffectivePhaseIndexScene(3, 65, true) == -1 &&
+        EngineTestEffectivePhaseIndexScene(3, 66, false) == -1,
+        "6.5 and 6.6 keep rejecting phase 3 regardless of scene");
+
+    FeatureSettings savedSettings = gFeatureSettings;
+    for (bool& enabled : gFeatureSettings.animationKinds) enabled = false;
+    Check(!EngineTestSuperWaitKindAllowed(0xFF) && !EngineTestSuperWaitKindAllowed(0),
+        "generic presentation is disabled when every animation kind is off");
+    for (size_t kind = 0; kind < static_cast<size_t>(AnimationKind::Count); ++kind) {
+        for (bool& enabled : gFeatureSettings.animationKinds) enabled = false;
+        gFeatureSettings.animationKinds[kind] = true;
+        Check(EngineTestSuperWaitKindAllowed(static_cast<int>(kind)) &&
+            EngineTestSuperWaitKindAllowed(0xFF) &&
+            !EngineTestSuperWaitKindAllowed(-1) &&
+            !EngineTestSuperWaitKindAllowed(static_cast<int>(AnimationKind::Count)),
+            "generic presentation follows any enabled animation kind");
+    }
+    gFeatureSettings.animationCamps[0] = true;
+    gFeatureSettings.animationCamps[1] = false;
+    gFeatureSettings.animationCamps[2] = true;
+    Check(EngineTestSuperCampAllowed(0) && !EngineTestSuperCampAllowed(1) &&
+        EngineTestSuperCampAllowed(2) && !EngineTestSuperCampAllowed(3),
+        "camp gate keeps the three phase flags and rejects unknown phases");
+    gFeatureSettings = savedSettings;
 
     printf("Engine verification: %d failures\n", failures);
     return failures ? 1 : 0;

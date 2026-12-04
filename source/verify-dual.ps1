@@ -1,6 +1,7 @@
 ﻿param([string]$OutputDirectory, [string]$GameRoot64, [string]$GameRoot65, [string]$GameRoot66,
     [string]$BuildDirectory, [string]$GameRootPacked, [string]$GameRootNobuna, [string]$GameRootNobuna12,
-    [string]$GameRoot220, [string]$RuntimeImage220, [string]$OriginalAudio)
+    [string]$GameRoot220, [string]$RuntimeImage220, [string]$OriginalAudio,
+    [string]$GameRootYanyun)
 $ErrorActionPreference = 'Stop'
 $sourceRoot = $PSScriptRoot
 # The repository is kept beside the three local game fixtures under the
@@ -21,6 +22,7 @@ $fixtureNobuna = if ($GameRootNobuna) { [IO.Path]::GetFullPath($GameRootNobuna) 
 $fixtureNobuna12 = if ($GameRootNobuna12) { [IO.Path]::GetFullPath($GameRootNobuna12) } else { Join-Path $workspace '基底\信奈的野望12关版（密码nobuna）' }
 $fixturePacked = if ($GameRootPacked) { [IO.Path]::GetFullPath($GameRootPacked) } else { Join-Path $workspace '基底\大明6.6 发ZQ看似修改其实全是bug但没什么吊影响版本' }
 $fixture220 = if ($GameRoot220) { [IO.Path]::GetFullPath($GameRoot220) } else { Join-Path $workspace '基底\加强版2.2.0' }
+$fixtureYanyun = if ($GameRootYanyun) { [IO.Path]::GetFullPath($GameRootYanyun) } else { Join-Path $workspace '基底\燕云异闻录26关版本2026.12.1' }
 $runtime220 = if ($RuntimeImage220) { [IO.Path]::GetFullPath($RuntimeImage220) } else { Join-Path $workspace '验证\加速功能修复-20261024\2.2.0-runtime\pid6152-mainimage.rva.bin' }
 $exe64 = Join-Path $fixture64 'Ekd5.exe'
 $exe65 = Join-Path $fixture65 'Ekd5.exe'
@@ -72,6 +74,8 @@ foreach ($generation in @('64','65','66')) {
         }
         Invoke-Check "$generation-PeImageTests" (Join-Path $targetRoot 'PeImageTests.exe') @()
         Invoke-Check "$generation-LayoutTests" (Join-Path $targetRoot 'LayoutTests.exe') @($exe)
+        Invoke-Check "$generation-Legacy64Tests" (Join-Path $targetRoot 'Legacy64Tests.exe') @($exe)
+        Invoke-Check "$generation-LegacySwitchTests" (Join-Path $targetRoot 'LegacySwitchTests.exe') @($exe)
         Invoke-Check "$generation-EngineProfileTests" (Join-Path $targetRoot 'EngineProfileTests.exe') @($exe64,$exe65,$exe66)
         if ($generation -eq '66' -and (Test-Path -LiteralPath (Join-Path $fixturePacked 'Ekd5.exe'))) {
             Invoke-Check '66-PackedEnigmaEngineProfile' (Join-Path $targetRoot 'EngineProfileTests.exe') @('--packed',(Join-Path $fixturePacked 'Ekd5.exe'))
@@ -98,6 +102,11 @@ foreach ($generation in @('64','65','66')) {
             }
             Invoke-Check "$generation-Guide-$scenario" (Join-Path $targetRoot 'GuideTests.exe') @((Join-Path $fixture ('RS\' + $scenario)),$fixture,$guideMode)
         }
+        Invoke-Check "$generation-GuideExclusiveScan" (Join-Path $targetRoot 'GuideTests.exe') @('--scan-exclusive',$fixture)
+        if ($generation -eq '66' -and (Test-Path -LiteralPath (Join-Path $fixtureYanyun 'RS\S_00.eex'))) {
+            Invoke-Check '66-YanyunGuide-S_00' (Join-Path $targetRoot 'GuideTests.exe') @((Join-Path $fixtureYanyun 'RS\S_00.eex'),$fixtureYanyun,'--yanyun-s00')
+            Invoke-Check '66-YanyunGuide-S_07' (Join-Path $targetRoot 'GuideTests.exe') @((Join-Path $fixtureYanyun 'RS\S_07.eex'),$fixtureYanyun,'--yanyun-s07')
+        }
     } finally { Pop-Location }
 }
 $testRoot = Join-Path $buildRoot '66'
@@ -108,14 +117,22 @@ $required = @('66-NoExtensionSaveTransactions-Nobuna15','66-NoExtensionSaveTrans
     '66-VerifiedExtensionSaveTransactions','65-Protected220Profile','65-Protected220RuntimeResources',
     '64-SaveEnhancerTests','65-SaveEnhancerTests','66-SaveEnhancerTests',
     '64-SaveTransactionsTests','65-SaveTransactionsTests','66-SaveTransactionsTests',
-    '64-GuideSynthetic','65-GuideSynthetic','66-GuideSynthetic','InstallerResources','InstallerTransactions',
+    '64-GuideSynthetic','65-GuideSynthetic','66-GuideSynthetic',
+    '64-GuideExclusiveScan','65-GuideExclusiveScan','66-GuideExclusiveScan',
+    'InstallerResources','InstallerTransactions',
     '64-ConfigTests','65-ConfigTests','66-ConfigTests','66-NativeExtensionFixtureTests',
     '65-Protected220Guide-S_00.eex','65-Protected220Guide-S_01.eex',
     '65-Protected220Guide-S_11.eex','65-Protected220Guide-S_58.eex',
     '64-PeImageTests','65-PeImageTests','66-PeImageTests',
+    '64-LayoutTests','65-LayoutTests','66-LayoutTests',
+    '64-Legacy64Tests','65-Legacy64Tests','66-Legacy64Tests',
+    '64-LegacySwitchTests','65-LegacySwitchTests','66-LegacySwitchTests',
     '64-ProtectedRuntimeTests','65-ProtectedRuntimeTests','66-ProtectedRuntimeTests',
     '64-RuntimeStartupTests','65-RuntimeStartupTests','66-RuntimeStartupTests',
     '66-PackedEnigmaEngineProfile','66-DamingGuideControlChanges')
+if (Test-Path -LiteralPath (Join-Path $fixtureYanyun 'RS\S_00.eex')) {
+    $required += @('66-YanyunGuide-S_00','66-YanyunGuide-S_07')
+}
 foreach ($contract in $required) {
     $rows = @($script:results | Where-Object { $_.Test -eq $contract })
     if ($rows.Count -ne 1 -or $rows[0].ExitCode -ne 0) { throw "Required release contract missing or failed: $contract" }

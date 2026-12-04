@@ -54,6 +54,21 @@ inline Bytes Turn(int turn) {
         std::array<int, 2>{turn, 0}, 1);
     return bytes;
 }
+inline Bytes Phase(int phase) {
+    Bytes bytes;
+    Command(bytes, 0x40, std::array<unsigned, 1>{4}, std::array<int, 1>{phase});
+    return bytes;
+}
+inline Bytes VariableCompare(const std::vector<int>& left, const std::vector<int>& right) {
+    Bytes bytes;
+    Word(bytes, 0x05);
+    for (const std::vector<int>* side : {&left, &right}) {
+        Word(bytes, 4); // The 0x05 array reader ignores the parameter tag.
+        Word(bytes, static_cast<unsigned>(side->size()));
+        for (int value : *side) Word(bytes, static_cast<unsigned>(value));
+    }
+    return bytes;
+}
 inline void Child(Bytes& parent, const Bytes& body, const Bytes& condition = {}) {
     Word(parent, 1);
     if (condition.empty()) Text(parent, 2, "fixture child");
@@ -105,6 +120,52 @@ inline void Call(Bytes& bytes) {
     Word(bytes, 0x72); Word(bytes, 4); Dword(bytes, 13);
     Word(bytes, 5); bytes.push_back('0'); bytes.push_back(0);
 }
+inline void Duel(Bytes& bytes, int first = 0, int second = 1) {
+    Command(bytes, 0x68, std::array<unsigned, 3>{2, 2, 0x4F},
+        std::array<int, 3>{first, second, 24});
+}
+inline void StateChange(Bytes& bytes, int person, int attribute = 0, int change = 2,
+    int abnormal = 0, int hpLoss = 0, int mpLoss = 0) {
+    Command(bytes, 0x4D,
+        std::array<unsigned, 13>{0x41, 2, 4, 4, 4, 4, 4, 3, 0x2F, 0x18, 0x30, 4, 4},
+        std::array<int, 13>{0, person, 0, 0, 0, 0, 0, 0, attribute, change,
+            abnormal, hpLoss, mpLoss}, 6268);
+}
+inline Bytes Complete() {
+    Bytes bytes;
+    Command(bytes, 0x41, std::array<unsigned, 8>{4, 4, 4, 4, 4, 4, 4, 4},
+        std::array<int, 8>{2, 0, 2, 0, 0, 0, 0, 0}, 242);
+    return bytes;
+}
+inline Bytes VariableTest(int variable, int value, int type = 1) {
+    Bytes bytes;
+    Command(bytes, 0x79, std::array<unsigned, 5>{0x52, 4, 0x56, 0x52, 4},
+        std::array<int, 5>{4, variable, type, 0, value}, 18);
+    return bytes;
+}
+inline Bytes StatusTest(int person, int amount, int comparison) {
+    Bytes bytes;
+    Command(bytes, 0x36, std::array<unsigned, 4>{2, 0x23, 4, 0x24},
+        std::array<int, 4>{person, 7, amount, comparison}, 4);
+    return bytes;
+}
+inline Bytes Retreat(Bytes& bytes, int person, bool death) {
+    Command(bytes, 0x53, std::array<unsigned, 8>{2, 2, 4, 4, 4, 4, 4, 4},
+        std::array<int, 8>{0, person, 0, 0, 0, 0, 0, death ? 1 : 0}, 60);
+    return bytes;
+}
+inline Bytes ChoicePrompt(const char* text) {
+    Bytes bytes;
+    Text(bytes, 0x12, text);
+    Word(bytes, 0);
+    Word(bytes, 2);
+    return bytes;
+}
+inline Bytes ChoiceBranch(int branch) {
+    Bytes bytes;
+    Command(bytes, 0x13, std::array<unsigned, 1>{4}, std::array<int, 1>{branch}, 1);
+    return bytes;
+}
 inline void FriendDeployment(Bytes& bytes, int person = 1, int policy = 1) {
     Word(bytes, 0x46);
     const std::array<unsigned, 11> tags{2, 0x26, 4, 4, 0x2B, 0x3E, 0x45, 7, 2, 4, 4};
@@ -125,6 +186,13 @@ inline void AllyPosition(Bytes& bytes, int sortieOrder = 0) {
 inline bool Has(const std::wstring& text, const wchar_t* needle) {
     return text.find(needle) != std::wstring::npos;
 }
+inline size_t Occurrences(const std::wstring& text, const std::wstring& needle) {
+    if (needle.empty()) return 0;
+    size_t count = 0;
+    for (size_t at = 0; (at = text.find(needle, at)) != std::wstring::npos; at += needle.size())
+        ++count;
+    return count;
+}
 inline std::wstring Section(const std::wstring& text, const wchar_t* heading,
     const wchar_t* next) {
     const size_t begin = text.find(heading);
@@ -132,11 +200,35 @@ inline std::wstring Section(const std::wstring& text, const wchar_t* heading,
     const size_t end = next && *next ? text.find(next, begin) : std::wstring::npos;
     return text.substr(begin, end == std::wstring::npos ? end : end - begin);
 }
+inline std::wstring Chapter(const std::wstring& text, const wchar_t* heading,
+    const wchar_t* stop1, const wchar_t* stop2 = nullptr, const wchar_t* stop3 = nullptr) {
+    const size_t begin = text.find(heading);
+    if (begin == std::wstring::npos) return {};
+    size_t end = std::wstring::npos;
+    for (const wchar_t* stop : {stop1, stop2, stop3}) {
+        if (!stop || !*stop) continue;
+        const size_t found = text.find(stop, begin + 1);
+        if (found != std::wstring::npos && found < end) end = found;
+    }
+    return text.substr(begin, end == std::wstring::npos ? end : end - begin);
+}
+inline std::wstring Story(const std::wstring& text) {
+    return Chapter(text, L"一、剧情：", L"二、对话：", L"三、单挑：", L"四、状态变更：");
+}
 inline std::wstring Dialogues(const std::wstring& text) {
-    return Section(text, L"一、人物对话与单挑", L"二、伏兵");
+    return Chapter(text, L"二、对话：", L"三、单挑：", L"四、状态变更：", L"五、道具获取：");
+}
+inline std::wstring Duels(const std::wstring& text) {
+    return Chapter(text, L"三、单挑：", L"四、状态变更：", L"五、道具获取：");
 }
 inline std::wstring Ai(const std::wstring& text) {
-    return Section(text, L"三、部队 AI 与控制变化", L"四、状态与奖惩");
+    return Chapter(text, L"四、状态变更：", L"五、道具获取：");
+}
+inline std::wstring Rewards(const std::wstring& text) {
+    return Chapter(text, L"五、道具获取：", L"");
+}
+inline std::wstring Ambush(const std::wstring& text) {
+    return Ai(text);
 }
 inline bool LineHas(const std::wstring& text, const wchar_t* first, const wchar_t* second) {
     for (size_t start = 0; start < text.size();) {
@@ -151,9 +243,44 @@ inline bool LineHas(const std::wstring& text, const wchar_t* first, const wchar_
 inline bool Unknown(const std::wstring& text) {
     return Has(text, L"脚本变量") && Has(text, L"决定");
 }
+inline bool HasPositivePhrase(const std::wstring& text, const std::wstring& phrase) {
+    for (size_t at = 0; (at = text.find(phrase, at)) != std::wstring::npos; at += phrase.size()) {
+        if (text.compare(at + phrase.size(), 3, L"未发生") != 0) return true;
+    }
+    return false;
+}
+inline bool HasExclusiveConditionJoin(const std::wstring& text) {
+    static const wchar_t* phases[] = {L"我军阶段开始", L"友军阶段开始", L"敌军阶段开始"};
+    for (size_t start = 0; start <= text.size();) {
+        const size_t end = text.find(L'\n', start);
+        const std::wstring line = text.substr(start,
+            end == std::wstring::npos ? std::wstring::npos : end - start);
+        size_t alternativeStart = 0;
+        while (alternativeStart <= line.size()) {
+            const size_t alternativeEnd = line.find(L" 或 ", alternativeStart);
+            const std::wstring alternative = line.substr(alternativeStart,
+                alternativeEnd == std::wstring::npos ? std::wstring::npos : alternativeEnd - alternativeStart);
+            int positivePhases = 0;
+            for (const wchar_t* phase : phases)
+                if (HasPositivePhrase(alternative, phase)) ++positivePhases;
+            if (positivePhases > 1) return true;
+            if (alternativeEnd == std::wstring::npos) break;
+            alternativeStart = alternativeEnd + 4;
+        }
+        if (end == std::wstring::npos) break;
+        start = end + 1;
+    }
+    for (int first = 1; first <= 99; ++first)
+        for (int second = 1; second <= 99; ++second) {
+            if (first == second) continue;
+            if (HasPositivePhrase(text, L"第 " + std::to_wstring(first) + L" 回合且第 " +
+                std::to_wstring(second) + L" 回合")) return true;
+        }
+    return false;
+}
 
 // Build and Check are injected by each executable; no production algorithm is
-// duplicated here. Assert meanings and association boundaries, not entry counts.
+// duplicated here. Assert the four-chapter meanings and separators.
 template<class Build, class Check>
 inline bool Run(Build build, Check check) {
     bool okay = true;
@@ -165,293 +292,392 @@ inline bool Run(Build build, Check check) {
         check(passed, name, text, diagnostics);
         okay = passed && okay;
     };
-    Bytes deploy; FriendDeployment(deploy);
-    Bytes actions; Dialogue(actions); Policy(actions, 1, 7);
-    run("4E friendly policy7 appears in dialogue and AI", Scenario({Event(deploy), Event(actions, Adjacent())}),
-        [](const auto& t, const auto&) { return LineHas(Dialogues(t), L"主角", L"可由玩家控制") &&
-            LineHas(Ai(t), L"友军甲", L"可由玩家控制"); });
 
-    for (int camp = 0; camp <= 6; ++camp) {
-        actions.clear(); AreaPolicy(actions, camp, 1);
-        const wchar_t* camps[] = {L"我军", L"友军", L"敌军", L"援军", L"我军及友军", L"敌军及援军", L"全部部队"};
-        run("4E full area and camp retained without deployments", Scenario(actions, Turn(3)),
-            [camp, &camps](const auto& t, const auto&) { return Has(Ai(t), L"主动出击") && Has(Ai(t), L"（1，2）") &&
-                Has(Ai(t), L"（3，4）") && (Has(Ai(t), camps[camp]) || (camp == 6 && Has(Ai(t), L"所有部队"))); });
+    {
+        Bytes actions; Dialogue(actions, "甲"); Dialogue(actions, "乙");
+        Command(actions, 0x3A, std::array<unsigned, 3>{4, 4, 4},
+            std::array<int, 3>{0, 1, 500}, 4);
+        run("adjacent dialogue uses the dialog chapter and hides adjacency", Scenario(actions, Adjacent(0, 1)),
+            [](const auto& t, const auto&) {
+                return Has(Dialogues(t), L"甲-乙") && !Has(Dialogues(t), L"相邻") &&
+                    LineHas(Rewards(t), L"触发甲-乙的对话后", L"获得 500 金钱");
+            });
     }
-    actions.clear(); Policy(actions, 3, 2);
-    run("4E explicit person retained without deployment", Scenario(actions, Turn(4)),
-        [](const auto& t, const auto&) { return LineHas(Ai(t), L"无部署丙", L"坚守原地"); });
-    actions.clear();
-    Command(actions, 0x4E, std::array<unsigned, 11>{0x2C, 2, 4, 4, 4, 4, 3, 7, 2, 4, 4},
-        std::array<int, 11>{-1, 1, 0, 0, 0, 0, -1, 1, -1, 0, 0}, 1596);
-    run("4E mode minus one uses the native single-person alias", Scenario(actions),
-        [](const auto& t, const auto& d) { return LineHas(Ai(t), L"友军甲", L"主动出击") &&
-            !Has(d, L"ai-target-unresolved") && !Has(Ai(t), L"原始指令"); });
-    actions.clear(); AllyPosition(actions, 0); Policy(actions, 3, 7);
-    run("4B sortie order does not fabricate person identity", Scenario(actions),
-        [](const auto& t, const auto&) { return LineHas(Ai(t), L"无部署丙", L"可由玩家控制") &&
-            !LineHas(Ai(t), L"主角", L"可由玩家控制"); });
 
-    Bytes first; Policy(first, 1, 2); Bytes second; Policy(second, 1, 1);
-    run("4E later return to initial policy is retained", Scenario({Event(deploy), Event(first, Turn(2)), Event(second, Turn(3))}),
-        [](const auto& t, const auto&) { return Has(Ai(t), L"坚守原地") && Has(Ai(t), L"主动出击"); });
-    actions.clear(); Policy(actions, 1, 3, 2); Policy(actions, 1, 4, -1, 8, 9);
-    Policy(actions, 1, 5, 2); Policy(actions, 1, 6, -1, 6, 7);
-    run("4E person and point target slots are preserved", Scenario(actions),
-        [](const auto& t, const auto&) { const auto a = Ai(t); return Has(a, L"攻击指定武将") && Has(a, L"目标乙") &&
-            Has(a, L"跟随指定武将") && Has(a, L"8，9") && Has(a, L"6，7"); });
+    {
+        Bytes actions; Dialogue(actions, "甲"); Dialogue(actions, "乙"); Duel(actions, 0, 1);
+        run("same event dialogue and duel appear only in the duel chapter", Scenario(actions, Adjacent(0, 1)),
+            [](const auto& t, const auto&) {
+                return !Has(Dialogues(t), L"甲-乙") && Has(Duels(t), L"主角-友军甲") &&
+                    !Has(Dialogues(t), L"单挑");
+            });
+    }
 
-    actions.clear(); Policy(actions, -2, 7);
-    run("4E variable person is not treated as a literal person ID", Scenario(actions),
-        [](const auto& t, const auto& d) { return !Ai(t).empty() && (Has(Ai(t), L"变量") || !d.empty()) &&
-            !Has(t, L"武将 -2") && !LineHas(Ai(t), L"主角", L"可由玩家控制"); });
-    actions.clear(); AreaPolicy(actions, 1, 7, -1, 2, 3, 4);
-    run("4E dynamic area remains explicit and does not guess coordinates", Scenario(actions),
-        [](const auto& t, const auto& d) { return !Ai(t).empty() && (Has(Ai(t), L"变量") || !d.empty()) && !Has(t, L"（-1，2）"); });
-    actions.clear(); Policy(actions, 1027, 7);
-    run("4E special current-person selector is not a literal person ID", Scenario(actions),
-        [](const auto& t, const auto& d) { return !Ai(t).empty() && !Has(t, L"武将 1027") &&
-            (Has(Ai(t), L"当前") || Has(Ai(t), L"特殊人物选择器") || !d.empty()); });
-    actions.clear(); Policy(actions, 1, 7, -1, 0, 0, 0x7F);
-    run("4E unknown person tag cannot prove a direct control target", Scenario(actions),
-        [](const auto& t, const auto& d) { return !d.empty() && !LineHas(Ai(t), L"友军甲", L"可由玩家控制"); });
+    {
+        Bytes actions; Dialogue(actions, "甲"); StateChange(actions, 0, 0, 2);
+        run("single-speaker dialogue uses the inherited turn condition",
+            Scenario(std::vector<Bytes>{Event(actions, Turn(3))}),
+            [](const auto& t, const auto&) {
+                return !Has(Dialogues(t), L"甲") && !Has(Ai(t), L"触发甲的对话后") &&
+                    LineHas(Ai(t), L"第 3 回合开始", L"主角攻击上升");
+            });
+    }
 
-    actions.clear(); Assign(actions, 0, 7); Control(actions, 0, 1); Assign(actions, 0, 8); Control(actions, 0, 1);
-    run("78 raw7 enables control and raw8 disables it", Scenario(actions),
-        [](const auto& t, const auto&) { return Has(Ai(t), L"可由玩家控制") && Has(Ai(t), L"设为不可控"); });
-    actions.clear(); Assign(actions, 0, 0); Control(actions, 0, 1); Assign(actions, 0, 4); Control(actions, 0, 1);
-    run("78 raw0 and raw4 do not invent policy targets", Scenario(actions),
-        [](const auto& t, const auto&) { return Has(Ai(t), L"原始字节设为 0") &&
-            Has(Ai(t), L"原始字节设为 4") && !Has(Ai(t), L"目标乙") &&
-            !Has(Ai(t), L"被动出击") && !Has(Ai(t), L"可由玩家控制"); });
-    actions.clear(); Control(actions, 5, 1);
-    run("78 unknown variable keeps a control event", Scenario(actions),
-        [](const auto& t, const auto&) { return Unknown(Ai(t)) && Has(Ai(t), L"5") && !Has(Ai(t), L"可由玩家控制"); });
-    actions.clear(); Assign(actions, 0, 7); Assign(actions, 0, 8); Control(actions, 0, 1);
-    run("77 latest constant overwrites earlier control value", Scenario(actions),
-        [](const auto& t, const auto&) { return Has(Ai(t), L"设为不可控") && !Has(Ai(t), L"可由玩家控制"); });
-    actions.clear(); Assign(actions, 0, 7); Assign(actions, 0, 1, 0); Control(actions, 0, 1);
-    run("77 unsupported arithmetic invalidates known control value", Scenario(actions),
-        [](const auto& t, const auto&) { return Unknown(Ai(t)) && !Has(Ai(t), L"可由玩家控制"); });
-    actions.clear(); Assign(actions, 0, 7); Control(actions, 0, 2, 0, 2); Control(actions, 0, 1);
-    run("78 read invalidates previously known variable", Scenario(actions),
-        [](const auto& t, const auto&) { return Unknown(Ai(t)) && !Has(Ai(t), L"可由玩家控制"); });
-    actions.clear(); Assign(actions, 0, 7); Call(actions); Control(actions, 0, 1);
-    run("script function call invalidates constant assumptions", Scenario(actions),
-        [](const auto& t, const auto&) { return Unknown(Ai(t)) && !Has(Ai(t), L"可由玩家控制"); });
-    first.clear(); Assign(first, 0, 7); second.clear(); Control(second, 0, 1);
-    actions.clear(); Child(actions, first, Adjacent(0, 1)); Child(actions, second, Adjacent(0, 2));
-    run("constant from a sibling branch does not leak", Scenario(actions),
-        [](const auto& t, const auto&) { return Unknown(Ai(t)) && !Has(Ai(t), L"可由玩家控制"); });
-    run("constant from a different event does not leak", Scenario({Event(first), Event(second, Turn(2))}),
-        [](const auto& t, const auto&) { return Unknown(Ai(t)) && !Has(Ai(t), L"可由玩家控制"); });
-    actions.clear(); Assign(actions, 0, 7); Control(actions, 0, -2);
-    run("78 dynamic person does not guess a literal identity", Scenario(actions),
-        [](const auto& t, const auto& d) { return !Ai(t).empty() && (Has(Ai(t), L"变量") || !d.empty()) && !Has(t, L"武将 -2"); });
-    actions.clear(); Assign(actions, 0, 7); Control(actions, 0, 1, 1, 31);
-    run("78 other attributes are not control changes", Scenario(actions),
-        [](const auto& t, const auto&) { return !Has(Ai(t), L"可由玩家控制"); });
-    actions.clear(); Assign(actions, 0, 7); Control(actions, 0, 1, 1, 32, 0x7F);
-    run("78 unknown tag cannot turn a variable into a proven target", Scenario(actions),
-        [](const auto& t, const auto& d) { return !d.empty() && !LineHas(Ai(t), L"友军甲", L"可由玩家控制"); });
+    {
+        Bytes actions; Dialogue(actions, "甲"); StateChange(actions, 0, 0, 2);
+        run("single-speaker adjacent dialogue is hidden from the dialog chapter",
+            Scenario(actions, Adjacent(0, 1)),
+            [](const auto& t, const auto&) {
+                return !Has(Dialogues(t), L"甲") &&
+                    LineHas(Ai(t), L"主角与友军甲相邻后", L"主角攻击上升");
+            });
+    }
 
-    Bytes child; Assign(child, 0, 7); Control(child, 0, 1);
-    actions.clear(); Dialogue(actions); Child(actions, child);
-    run("parent dialogue associates with a later nested control write", Scenario(actions, Adjacent()),
-        [](const auto& t, const auto&) { return LineHas(Dialogues(t), L"主角", L"可由玩家控制") && Has(Ai(t), L"可由玩家控制"); });
-    actions = child; Dialogue(actions, "LaterSpeaker");
-    run("a later dialogue does not claim an earlier control write", Scenario(actions, Adjacent()),
-        [](const auto& t, const auto&) { return Has(Ai(t), L"可由玩家控制") &&
-            !Has(Dialogues(t), L"可由玩家控制"); });
-    first.clear(); Dialogue(first, "SiblingSpeaker"); actions.clear();
-    Child(actions, first, Adjacent(0, 1)); Child(actions, child, Adjacent(0, 2));
-    run("dialogue in a sibling branch does not claim control write", Scenario(actions),
-        [](const auto& t, const auto&) { return Has(Ai(t), L"可由玩家控制") &&
-            !Has(Dialogues(t), L"可由玩家控制"); });
+    {
+        Bytes actions; Dialogue(actions, "甲"); StateChange(actions, 0, 0, 2);
+        run("single-speaker dialogue without inherited condition uses battle start",
+            Scenario(actions),
+            [](const auto& t, const auto&) {
+                return !Has(Dialogues(t), L"甲") &&
+                    LineHas(Ai(t), L"战斗开始时", L"主角攻击上升") &&
+                    !Has(Ai(t), L"事件执行后") &&
+                    !Has(Ai(t), L"触发甲的对话后");
+            });
+    }
 
-    actions.clear(); Dialogue(actions);
-    Assign(actions, 0, 7); Control(actions, 0, 1);
-    Assign(actions, 0, 0); Control(actions, 0, 1);
-    Assign(actions, 0, 7); Control(actions, 0, 1);
-    run("dialogue preserves control round trip in execution order", Scenario(actions, Adjacent()),
-        [](const auto& t, const auto&) {
-            const auto d = Dialogues(t);
-            const size_t firstControl = d.find(L"可由玩家控制");
-            const size_t middle = d.find(L"原始字节设为 0", firstControl);
-            const size_t lastControl = d.find(L"可由玩家控制", middle);
-            return firstControl != std::wstring::npos && middle != std::wstring::npos &&
-                lastControl != std::wstring::npos && firstControl < middle && middle < lastControl;
-        });
-    actions.clear(); Dialogue(actions); Child(actions, child, Turn(3));
-    run("nested later condition does not become the parent dialogue trigger", Scenario(actions),
-        [](const auto& t, const auto&) {
-            const auto d = Dialogues(t);
-            const size_t dialogue = d.find(L"触发对话");
-            const size_t turn = d.find(L"第 3 回合");
-            const size_t control = d.find(L"可由玩家控制");
-            return dialogue != std::wstring::npos && turn != std::wstring::npos &&
-                control != std::wstring::npos && dialogue < turn && turn < control;
-        });
-    actions.clear(); Dialogue(actions);
-    Command(actions, 0x76, std::array<unsigned, 1>{4}, std::array<int, 1>{0}, 1);
-    Append(actions, child);
-    run("unconditional jump closes preceding dialogue association", Scenario(actions, Adjacent()),
-        [](const auto& t, const auto&) { return Has(Ai(t), L"可由玩家控制") &&
-            !Has(Dialogues(t), L"可由玩家控制"); });
-    Bytes duel;
-    Command(duel, 0x68, std::array<unsigned, 3>{2, 2, 0x4F}, std::array<int, 3>{0, 1, 24});
-    actions.clear(); Dialogue(actions); Child(actions, duel); Policy(actions, 1, 7);
-    run("nested duel survives when later outcomes return to its parent", Scenario(actions, Adjacent()),
-        [](const auto& t, const auto&) { return Has(Dialogues(t), L"触发单挑") &&
-            Has(Dialogues(t), L"可由玩家控制"); });
-    actions.clear(); Dialogue(actions); Policy(actions, 1, 7); Child(actions, duel);
-    run("a later nested duel does not move an earlier control change after it", Scenario(actions, Adjacent()),
-        [](const auto& t, const auto&) {
-            const auto d = Dialogues(t);
-            const size_t dialogue = d.find(L"触发对话");
-            const size_t control = d.find(L"可由玩家控制");
-            const size_t duelAt = d.find(L"触发单挑");
-            return dialogue != std::wstring::npos && control != std::wstring::npos &&
-                duelAt != std::wstring::npos && dialogue < control && control < duelAt &&
-                LineHas(d, L"触发对话", L"可由玩家控制") &&
-                !LineHas(d, L"单挑", L"可由玩家控制") && Has(Ai(t), L"可由玩家控制");
-        });
-    Bytes laterControl; Policy(laterControl, 1, 7);
-    actions.clear(); Dialogue(actions); Child(actions, duel); Child(actions, laterControl, Turn(3));
-    run("a control branch after a duel keeps its extra turn condition in both chapters", Scenario(actions, Adjacent()),
-        [](const auto& t, const auto&) {
-            const auto d = Dialogues(t);
-            const size_t duelAt = d.find(L"触发单挑");
-            const size_t later = d.find(L"；随后，");
-            const size_t turn = d.find(L"第 3 回合开始");
-            const size_t control = d.find(L"可由玩家控制");
-            return LineHas(d, L"触发对话", L"可由玩家控制") &&
-                duelAt != std::wstring::npos && later != std::wstring::npos &&
-                turn != std::wstring::npos && control != std::wstring::npos &&
-                duelAt < later && later < turn && turn < control &&
-                LineHas(Ai(t), L"第 3 回合开始", L"可由玩家控制");
-        });
-    Bytes unknownCondition;
-    Command(unknownCondition, 0x79, std::array<unsigned, 5>{0x52, 4, 0x56, 0x52, 4},
-        std::array<int, 5>{4, 10, 2, 0, 120}, 18);
-    actions.clear(); Dialogue(actions); Child(actions, duel); Child(actions, laterControl, unknownCondition);
-    run("a control branch after a duel retains unknown conditions and diagnoses them", Scenario(actions, Adjacent()),
-        [](const auto& t, const auto& diagnostics) {
-            const auto d = Dialogues(t);
-            const size_t duelAt = d.find(L"触发单挑");
-            const size_t later = d.find(L"；随后，");
-            const size_t condition = d.find(L"满足其他事件条件");
-            const size_t control = d.find(L"可由玩家控制");
-            return LineHas(d, L"触发对话", L"可由玩家控制") &&
-                duelAt != std::wstring::npos && later != std::wstring::npos &&
-                condition != std::wstring::npos && control != std::wstring::npos &&
-                duelAt < later && later < condition && condition < control &&
-                LineHas(Ai(t), L"满足其他事件条件", L"可由玩家控制") &&
-                Has(diagnostics, L"condition-unresolved: id=121");
-        });
+    {
+        Bytes first; Dialogue(first, "甲"); StateChange(first, 0, 0, 2);
+        Bytes second; Dialogue(second, "乙"); StateChange(second, 0, 0, 2);
+        run("unconditional identical changes merge under battle start",
+            Scenario({Event(first), Event(second)}),
+            [](const auto& t, const auto&) {
+                return LineHas(Ai(t), L"战斗开始时", L"主角攻击上升") &&
+                    Occurrences(Ai(t), L"主角攻击上升") == 1;
+            });
+    }
 
-    first.clear(); Assign(first, 0, 263); Control(first, 0, 1);
-    second.clear(); Assign(second, 0, -248); Control(second, 0, 3);
-    run("78 writes the native low byte for positive and negative integers", Scenario({Event(first), Event(second)}),
-        [](const auto& t, const auto&) { return LineHas(Ai(t), L"友军甲", L"可由玩家控制") &&
-            LineHas(Ai(t), L"无部署丙", L"设为不可控") &&
-            !LineHas(Ai(t), L"友军甲", L"设为不可控") &&
-            !LineHas(Ai(t), L"无部署丙", L"可由玩家控制"); });
-    child.clear(); Assign(child, 0, 8);
-    actions.clear(); Assign(actions, 0, 7); Child(actions, child, Turn(3)); Control(actions, 0, 1);
-    run("conditional child overwrite invalidates its parent's old constant", Scenario(actions),
-        [](const auto& t, const auto&) { return Unknown(Ai(t)) &&
-            !Has(Ai(t), L"可由玩家控制") && !Has(Ai(t), L"设为不可控"); });
-    first.clear(); Dialogue(first, "SameConditionSibling");
-    second.clear(); Assign(second, 0, 7); Control(second, 0, 1);
-    actions.clear(); Child(actions, first, Adjacent(0, 1)); Child(actions, second, Adjacent(0, 1));
-    run("equal condition text does not join sibling dialogue and control", Scenario(actions),
-        [](const auto& t, const auto&) { return Has(Ai(t), L"可由玩家控制") &&
-            !Has(Dialogues(t), L"可由玩家控制"); });
-    actions.clear(); Dialogue(actions);
-    Command(actions, 0x38, std::array<unsigned, 4>{2, 0x23, 0x34, 4},
-        std::array<int, 4>{0, 0, 1, 50}, 8);
-    Policy(actions, 1, 7);
-    run("dialogue owns both later ability reward and control while AI stays visible", Scenario(actions, Adjacent()),
-        [](const auto& t, const auto&) {
-            const auto d = Dialogues(t);
-            const size_t reward = d.find(L"主角攻击提升 50 点");
-            const size_t control = d.find(L"可由玩家控制");
-            return LineHas(d, L"主角攻击提升 50 点", L"可由玩家控制") &&
-                reward < control && LineHas(Ai(t), L"友军甲", L"可由玩家控制");
-        });
-    first.clear(); Dialogue(first, "SiblingA");
-    second.clear(); Dialogue(second, "SiblingB");
-    actions.clear(); Child(actions, first, Turn(3)); Child(actions, second, Turn(3));
-    run("same event and condition keep sibling dialogues separate", Scenario(actions),
-        [](const auto& t, const auto&) {
-            const auto d = Dialogues(t);
-            return !LineHas(d, L"SiblingA", L"SiblingB");
-        });
-    first.clear();
-    Command(first, 0x38, std::array<unsigned, 4>{2, 0x23, 0x34, 4},
-        std::array<int, 4>{0, 0, 1, 10}, 8);
-    second.clear();
-    Command(second, 0x38, std::array<unsigned, 4>{2, 0x23, 0x34, 4},
-        std::array<int, 4>{1, 0, 1, 20}, 8);
-    actions.clear(); Child(actions, first, Turn(3)); Child(actions, second, Turn(3));
-    run("same event and condition merge sibling reward effects", Scenario(actions),
-        [](const auto& t, const auto&) {
-            const auto rewards = Section(t, L"四、状态与奖惩", L"");
-            return LineHas(rewards, L"主角攻击提升 10 点", L"友军甲攻击提升 20 点");
-        });
-    first.clear(); Policy(first, 1, 7);
-    second.clear(); Policy(second, 2, 2);
-    actions.clear(); Child(actions, first, Turn(3)); Child(actions, second, Turn(3));
-    run("same event and condition merge sibling AI effects", Scenario(actions),
-        [](const auto& t, const auto&) {
-            const auto ai = Ai(t);
-            return LineHas(ai, L"友军甲", L"目标乙");
-        });
-    first.clear();
-    Command(first, 0x38, std::array<unsigned, 4>{2, 0x23, 0x34, 4},
-        std::array<int, 4>{0, 0, 1, 10}, 8);
-    second.clear();
-    Command(second, 0x38, std::array<unsigned, 4>{2, 0x23, 0x34, 4},
-        std::array<int, 4>{1, 0, 1, 20}, 8);
-    actions.clear();
-    run("same prefix in different events stays separate",
-        Scenario({Event(first, Turn(3)), Event(second, Turn(3))}),
-        [](const auto& t, const auto&) {
-            const auto rewards = Section(t, L"四、状态与奖惩", L"");
-            return !LineHas(rewards, L"主角攻击提升 10 点", L"友军甲攻击提升 20 点");
-        });
-    actions.clear(); Dialogue(actions, "*.1");
-    Command(actions, 0x38, std::array<unsigned, 4>{2, 0x23, 0x34, 4},
-        std::array<int, 4>{1, 0, 1, 10}, 8);
-    run("dialogue speaker pointer resolves to the person name", Scenario(actions),
-        [](const auto& t, const auto&) {
-            const auto d = Dialogues(t);
-            return LineHas(d, L"友军甲", L"触发对话") && !Has(d, L"*.1");
-        });
-    actions.clear();
-    static const wchar_t* abilityNames[] = {
-        L"攻击", L"防御", L"精神", L"爆发", L"士气", L"HP", L"MP",
-        L"当前HP", L"当前MP", L"等级", L"武力", L"统帅", L"智力", L"敏捷", L"运气"
-    };
-    for (int code = 0; code <= 14; ++code)
-        Command(actions, 0x38, std::array<unsigned, 4>{2, 0x23, 0x34, 4},
-            std::array<int, 4>{0, code, 1, 10 + code}, 8);
-    Command(actions, 0x38, std::array<unsigned, 4>{2, 0x23, 0x34, 4},
-        std::array<int, 4>{0, 15, 1, 50}, 8);
-    Command(actions, 0x38, std::array<unsigned, 4>{2, 0x23, 0x34, 4},
-        std::array<int, 4>{0, 17, 4, 50}, 8);
-    run("ability codes use the full name map and exclude portrait code 15", Scenario(actions),
-        [&](const auto& t, const auto&) {
-            const auto rewards = Section(t, L"四、状态与奖惩", L"");
-            for (int code = 0; code <= 14; ++code) {
-                const std::wstring expected = L"主角" + std::wstring(abilityNames[code]) +
-                    L"提升 " + std::to_wstring(10 + code) + L" 点";
-                if (!Has(rewards, expected.c_str())) return false;
-            }
-            return !Has(rewards, L"头像") && !Has(rewards, L"能力码 15") &&
-                Has(rewards, L"能力码 17");
-        });
+    {
+        Bytes first; Dialogue(first, "甲"); StateChange(first, 0, 0, 2);
+        Bytes second; Dialogue(second, "乙"); StateChange(second, 1, 0, 2);
+        run("unconditional different changes use one battle start line",
+            Scenario({Event(first), Event(second)}),
+            [](const auto& t, const auto&) {
+                return LineHas(Ai(t), L"战斗开始时", L"主角攻击上升；友军甲攻击上升");
+            });
+    }
+
+    {
+        Bytes firstItem;
+        Command(firstItem, 0x3D, std::array<unsigned, 4>{2, 2, 2, 2},
+            std::array<int, 4>{7, 0, 0, 0});
+        Bytes secondItem;
+        Command(secondItem, 0x3D, std::array<unsigned, 4>{2, 2, 2, 2},
+            std::array<int, 4>{7, 0, 0, 0});
+        run("same item with alternative conditions merges with or",
+            Scenario({Event(firstItem, Turn(2)), Event(secondItem, Turn(3))}),
+            [](const auto& t, const auto&) {
+                return Occurrences(Rewards(t), L"获得道具 7") == 1 &&
+                    LineHas(Rewards(t), L"第 2 回合开始", L" 或 ") &&
+                    Has(Rewards(t), L"第 3 回合开始");
+            });
+    }
+
+    {
+        Bytes firstItem;
+        Command(firstItem, 0x3D, std::array<unsigned, 4>{2, 2, 2, 2},
+            std::array<int, 4>{7, 0, 0, 0});
+        Bytes secondItem;
+        Command(secondItem, 0x3D, std::array<unsigned, 4>{2, 2, 2, 2},
+            std::array<int, 4>{8, 0, 0, 0});
+        run("different items with different conditions stay separate",
+            Scenario({Event(firstItem, Turn(2)), Event(secondItem, Turn(3))}),
+            [](const auto& t, const auto&) {
+                return Occurrences(Rewards(t), L"获得道具 7") == 1 &&
+                    Occurrences(Rewards(t), L"获得道具 8") == 1 &&
+                    !Has(Rewards(t), L" 或 ");
+            });
+    }
+
+    {
+        Bytes origin; Dialogue(origin, "甲"); Assign(origin, 20, 1);
+        Bytes effects;
+        Command(effects, 0x38, std::array<unsigned, 4>{2, 0x23, 0x34, 4},
+            std::array<int, 4>{0, 0, 1, 10}, 8);
+        run("variable origin from a single-speaker dialogue stays a dialogue condition",
+            Scenario({Event(origin), Event(effects, VariableTest(20, 1))}),
+            [](const auto& t, const auto&) {
+                return !Has(Dialogues(t), L"甲") &&
+                    LineHas(Ai(t), L"触发甲对话后", L"主角攻击提升 10 点");
+            });
+    }
+
+    {
+        Bytes actions; Dialogue(actions, "甲"); Dialogue(actions, "乙");
+        StateChange(actions, 0, 0, 2);
+        run("non-adjacent two-speaker dialogue uses the inherited turn condition",
+            Scenario(actions, Turn(3)),
+            [](const auto& t, const auto&) {
+                return !Has(Dialogues(t), L"甲-乙") &&
+                    LineHas(Ai(t), L"第 3 回合开始", L"主角攻击上升") &&
+                    !Has(Ai(t), L"触发甲-乙的对话后");
+            });
+    }
+
+    {
+        Bytes actions; Duel(actions, 0, 1); StateChange(actions, 0, 0, 2);
+        run("non-adjacent duel uses the inherited turn condition",
+            Scenario(actions, Turn(3)),
+            [](const auto& t, const auto&) {
+                return LineHas(Ai(t), L"第 3 回合开始", L"主角攻击上升") &&
+                    !Has(Ai(t), L"触发主角-友军甲的单挑后");
+            });
+    }
+
+    {
+        Bytes actions; Dialogue(actions, "甲"); Dialogue(actions, "乙");
+        Bytes item;
+        Command(item, 0x3D, std::array<unsigned, 4>{2, 2, 2, 2},
+            std::array<int, 4>{7, 0, 0, 0});
+        Child(actions, item, Complete());
+        run("non-adjacent dialogue uses the child completion condition",
+            Scenario(actions),
+            [](const auto& t, const auto&) {
+                return !Has(Dialogues(t), L"甲-乙") &&
+                    LineHas(Rewards(t), L"全灭敌军后", L"获得道具 7") &&
+                    !Has(Rewards(t), L"触发甲-乙的对话后");
+            });
+    }
+
+    {
+        Bytes actions; Dialogue(actions, "甲"); Dialogue(actions, "乙");
+        StateChange(actions, 0, 0, 2);
+        Bytes conditions = Adjacent(0, 1); Append(conditions, Turn(3));
+        run("adjacent dialogue notes include inherited conditions without adjacency",
+            Scenario(actions, conditions),
+            [](const auto& t, const auto&) {
+                return Has(Dialogues(t), L"甲-乙") &&
+                    Has(Dialogues(t), L"第 3 回合开始") &&
+                    !Has(Dialogues(t), L"相邻");
+            });
+    }
+
+    {
+        Bytes reward;
+        Command(reward, 0x3A, std::array<unsigned, 3>{4, 4, 4},
+            std::array<int, 3>{0, 1, 500}, 4);
+        run("unresolved variable is described as a variable change",
+            Scenario(reward, VariableTest(99, 1)),
+            [](const auto& t, const auto&) {
+                return LineHas(Rewards(t), L"变量99+1", L"获得 500 金钱");
+            });
+    }
+
+    {
+        Bytes choiceBody; Assign(choiceBody, 30, 1);
+        Bytes choiceBranch; Child(choiceBranch, choiceBody, ChoiceBranch(1));
+        Bytes choiceEvent; Child(choiceEvent, choiceBranch, ChoicePrompt("选项A\n选项B"));
+        Bytes reward;
+        Command(reward, 0x38, std::array<unsigned, 4>{2, 0x23, 0x34, 4},
+            std::array<int, 4>{0, 0, 1, 10}, 8);
+        run("choice variable uses the selected option as the condition",
+            Scenario({Event(choiceEvent), Event(reward, VariableTest(30, 1))}),
+            [](const auto& t, const auto&) {
+                return LineHas(Ai(t), L"选择「选项A」后", L"主角攻击提升 10 点");
+            });
+    }
+
+    {
+        Bytes aliveBody; StateChange(aliveBody, 0, 0, 2);
+        run("living general uses a status condition", Scenario(aliveBody, StatusTest(0, 1, 0)),
+            [](const auto& t, const auto&) {
+                return LineHas(Ai(t), L"主角存活后", L"主角攻击上升");
+            });
+    }
+
+    {
+        Bytes deathBody; Retreat(deathBody, 0, true); StateChange(deathBody, 0, 0, 2);
+        run("dead general uses a death condition", Scenario(deathBody, StatusTest(0, 0, 2)),
+            [](const auto& t, const auto&) {
+                return LineHas(Ai(t), L"主角死亡后", L"主角攻击上升") &&
+                    !Has(Ai(t), L"主角撤退后");
+            });
+    }
+
+    {
+        Bytes retreatBody; Retreat(retreatBody, 0, false); StateChange(retreatBody, 0, 0, 2);
+        run("retreat uses a retreat condition", Scenario(retreatBody, StatusTest(0, 0, 2)),
+            [](const auto& t, const auto&) {
+                return LineHas(Ai(t), L"主角撤退后", L"主角攻击上升") &&
+                    !Has(Ai(t), L"主角死亡后");
+            });
+    }
+
+    {
+        Bytes origin; Dialogue(origin, "甲"); Dialogue(origin, "乙"); Duel(origin, 0, 1); Assign(origin, 20, 1);
+        Bytes firstReward;
+        Command(firstReward, 0x38, std::array<unsigned, 4>{2, 0x23, 0x34, 4},
+            std::array<int, 4>{0, 0, 1, 10}, 8);
+        Bytes secondReward;
+        Command(secondReward, 0x38, std::array<unsigned, 4>{2, 0x23, 0x34, 4},
+            std::array<int, 4>{0, 1, 1, 20}, 8);
+        Bytes effects = firstReward; Append(effects, secondReward);
+        run("same variable origin merges status changes under one condition",
+            Scenario({Event(origin, Adjacent(0, 1)), Event(effects, VariableTest(20, 1))}),
+            [](const auto& t, const auto&) {
+                return LineHas(Ai(t), L"触发主角与友军甲单挑后",
+                    L"主角攻击提升 10 点；主角防御提升 20 点");
+            });
+    }
+
+    {
+        Bytes actions; Dialogue(actions, "甲");
+        Command(actions, 0x3D, std::array<unsigned, 4>{2, 2, 2, 2},
+            std::array<int, 4>{7, 0, 0, 0});
+        run("item acquisition uses the item chapter", Scenario(actions, Adjacent(0, 1)),
+            [](const auto& t, const auto&) {
+                return !Has(Dialogues(t), L"甲") &&
+                    LineHas(Rewards(t), L"主角与友军甲相邻后", L"获得道具 7");
+            });
+    }
+
+    {
+        Bytes first; Dialogue(first, "甲"); Dialogue(first, "乙");
+        Bytes second; Dialogue(second, "丙"); Dialogue(second, "丁");
+        run("dialog chapter separates entries by three spaces",
+            Scenario({Event(first, Adjacent(0, 1)), Event(second, Adjacent(2, 3))}),
+            [](const auto& t, const auto&) {
+                return Has(Dialogues(t), L"甲-乙") && Has(Dialogues(t), L"丙-丁") &&
+                    Has(Dialogues(t), L"   ");
+            });
+    }
+
+    {
+        Bytes first; Assign(first, 37, 1);
+        Bytes second; Assign(second, 38, 1);
+        Bytes actions; StateChange(actions, 0, 0, 2);
+        run("variable comparison renders the cleared side as a negation",
+            Scenario({Event(first, Phase(2)), Event(second, Phase(0)),
+                Event(actions, VariableCompare({37}, {38}))}),
+            [](const auto& t, const auto&) {
+                return LineHas(Ai(t), L"已进入敌军阶段", L"我军阶段开始未发生") &&
+                    !Has(t, L"我军阶段开始且敌军阶段开始");
+            });
+    }
+
+    {
+        Bytes origin; Assign(origin, 37, 1); Assign(origin, 38, 1);
+        Bytes actions; StateChange(actions, 0, 0, 2);
+        run("variable comparison drops a cleared duplicate of the same origin",
+            Scenario({Event(origin, Phase(0)), Event(actions, VariableCompare({37}, {38}))}),
+            [](const auto& t, const auto&) {
+                return !Has(t, L"我军阶段开始且我军阶段开始") &&
+                    !Has(t, L"我军阶段开始未发生") &&
+                    Occurrences(Ai(t), L"已进入我军阶段") == 1;
+            });
+    }
+
+    {
+        Bytes first; StateChange(first, 0, 0, 2);
+        Bytes second; StateChange(second, 0, 0, 2);
+        run("adjacent alternative status triggers merge with or",
+            Scenario({Event(first, Adjacent(0, 1)), Event(second, Turn(3))}),
+            [](const auto& t, const auto&) {
+                return Occurrences(Ai(t), L"主角攻击上升") == 1 &&
+                    LineHas(Ai(t), L"主角与友军甲相邻", L"第 3 回合开始");
+            });
+    }
+
+    {
+        Bytes first; StateChange(first, 0, 0, 2);
+        Bytes middle; StateChange(middle, 1, 0, 2);
+        Bytes last; StateChange(last, 0, 0, 2);
+        run("non-adjacent equal status effects stay separate",
+            Scenario({Event(first, Adjacent(0, 1)), Event(middle, Turn(3)),
+                Event(last, Turn(5))}),
+            [](const auto& t, const auto&) {
+                return Occurrences(Ai(t), L"主角攻击上升") == 2;
+            });
+    }
+
+    {
+        Bytes first; StateChange(first, 0, 0, 2);
+        Bytes second; StateChange(second, 1, 0, 2);
+        Bytes third; StateChange(third, 2, 0, 2);
+        run("chapter entries sort turns in ascending order",
+            Scenario({Event(first, Turn(5)), Event(second, Turn(2)), Event(third, Turn(3))}),
+            [](const auto& t, const auto&) {
+                const auto ai = Ai(t);
+                const size_t turn2 = ai.find(L"第 2 回合开始");
+                const size_t turn3 = ai.find(L"第 3 回合开始");
+                const size_t turn5 = ai.find(L"第 5 回合开始");
+                return turn2 != std::wstring::npos && turn3 != std::wstring::npos &&
+                    turn5 != std::wstring::npos && turn2 < turn3 && turn3 < turn5;
+            });
+    }
+
+    {
+        Bytes first; StateChange(first, 0, 0, 2);
+        Bytes untimed; StateChange(untimed, 1, 0, 2);
+        Bytes last; StateChange(last, 2, 0, 2);
+        run("untimed entries follow the largest turn seen so far",
+            Scenario({Event(first, Turn(5)), Event(untimed, Adjacent(0, 1)),
+                Event(last, Turn(2))}),
+            [](const auto& t, const auto&) {
+                const auto ai = Ai(t);
+                const size_t turn2 = ai.find(L"第 2 回合开始");
+                const size_t turn5 = ai.find(L"第 5 回合开始");
+                const size_t adjacent = ai.find(L"主角与友军甲相邻");
+                return turn2 != std::wstring::npos && turn5 != std::wstring::npos &&
+                    adjacent != std::wstring::npos && turn2 < turn5 && turn5 < adjacent;
+            });
+    }
+
+    {
+        Bytes consumer; Retreat(consumer, 0, true); StateChange(consumer, 0, 0, 2);
+        Bytes consumerConditions = StatusTest(0, 0, 2); Append(consumerConditions, Turn(1));
+        Bytes producer; Retreat(producer, 0, true);
+        run("death producer is ordered before the dependent event",
+            Scenario({Event(consumer, consumerConditions),
+                Event(producer, Turn(5))}),
+            [](const auto& t, const auto&) {
+                const auto ai = Ai(t);
+                const size_t death = ai.find(L"第 5 回合开始：主角死亡");
+                const size_t dependent = ai.find(L"主角死亡且第 1 回合开始");
+                return death != std::wstring::npos && dependent != std::wstring::npos &&
+                    death < dependent;
+            });
+    }
+
+    {
+        Bytes firstItem;
+        Command(firstItem, 0x3D, std::array<unsigned, 4>{2, 2, 2, 2},
+            std::array<int, 4>{7, 0, 0, 0});
+        Bytes lastItem;
+        Command(lastItem, 0x3D, std::array<unsigned, 4>{2, 2, 2, 2},
+            std::array<int, 4>{8, 0, 0, 0});
+        run("terminal rewards sort after turn rewards",
+            Scenario({Event(firstItem, Turn(2)), Event(lastItem, Complete())}),
+            [](const auto& t, const auto&) {
+                const auto rewards = Rewards(t);
+                const size_t turn = rewards.find(L"第 2 回合开始");
+                const size_t terminal = rewards.find(L"全灭敌军");
+                return turn != std::wstring::npos && terminal != std::wstring::npos &&
+                    turn < terminal;
+            });
+    }
+
+    {
+        Bytes origin; Retreat(origin, 2, false); Assign(origin, 32, 1);
+        Bytes actions; StateChange(actions, 0, 0, 2);
+        run("variable comparison keeps a single readable origin side",
+            Scenario({Event(origin, StatusTest(2, 0, 2)),
+                Event(actions, VariableCompare({31, 61}, {32}))}),
+            [](const auto& t, const auto&) {
+                return LineHas(Ai(t), L"目标乙撤退未发生", L"主角攻击上升") &&
+                    !Has(Ai(t), L"变量31") && !Has(Ai(t), L"变量61");
+            });
+    }
+
     return okay;
 }
 

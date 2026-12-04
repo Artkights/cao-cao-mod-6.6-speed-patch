@@ -23,7 +23,7 @@ $compilerOptions = @('/nologo','/O2','/W4','/WX','/MT','/EHsc','/utf-8','/std:c+
 $libraries = @('user32.lib','comctl32.lib','gdi32.lib','winmm.lib','shell32.lib','bcrypt.lib','ole32.lib','oleaut32.lib')
 $installSources = @('InstallCommon.cpp','PeImage.cpp','EngineProfile.cpp','EngineLayout.cpp','RPresentationLayout.cpp','SPresentationLayout.cpp')
 $featureSources = @('Guide.cpp','ScenarioScript.cpp','Features.cpp','FeatureUi.cpp','BattleRuntime.cpp','BattleInfo.cpp','SaveEnhancer.cpp','SaveTransactions.cpp','ScenarioLifecycle.cpp','BattleRosterRuntime.cpp','BattleStats.cpp','BattleStatsPersistence.cpp','StatsDiagnostics.cpp','AnimationRuntime.cpp','RPresentation.cpp','SPresentation.cpp','NoticePresentation.cpp','PresentationDiagnostics.cpp')
-$runtimeSources = @('Proxy.cpp','ProtectedRuntime.cpp','Engine.cpp') + $installSources + @('Ui.cpp') + $featureSources
+$runtimeSources = @('Proxy.cpp','ProtectedRuntime.cpp','Engine.cpp','HangWatchdog.cpp','Legacy64.cpp','LegacySwitches.cpp') + $installSources + @('Ui.cpp') + $featureSources
 $commonRoot = Join-Path $buildRoot 'common'
 New-Item -ItemType Directory -Force -Path $commonRoot | Out-Null
 Push-Location $commonRoot
@@ -48,8 +48,10 @@ foreach ($generation in @('64','65','66')) {
         if ($Tests) {
             $testSets = @(
                 @{Name='PeImageTests'; Files=@('PeImageTests.cpp','PeImage.cpp')},
-                @{Name='EngineTests'; Files=@('Engine.cpp','PeImage.cpp','EngineLayout.cpp','RPresentationLayout.cpp','SPresentationLayout.cpp','Features.cpp','EngineTests.cpp')},
-                @{Name='LayoutTests'; Files=@('Engine.cpp','PeImage.cpp','EngineLayout.cpp','RPresentationLayout.cpp','SPresentationLayout.cpp','Features.cpp','LayoutTests.cpp')},
+                @{Name='EngineTests'; Files=@('Engine.cpp','Legacy64.cpp','LegacySwitches.cpp','PeImage.cpp','EngineLayout.cpp','RPresentationLayout.cpp','SPresentationLayout.cpp','Features.cpp','EngineTests.cpp')},
+                @{Name='LayoutTests'; Files=@('Engine.cpp','Legacy64.cpp','LegacySwitches.cpp','PeImage.cpp','EngineLayout.cpp','RPresentationLayout.cpp','SPresentationLayout.cpp','Features.cpp','LayoutTests.cpp')},
+                @{Name='Legacy64Tests'; Files=@('Engine.cpp','Legacy64.cpp','LegacySwitches.cpp','PeImage.cpp','EngineLayout.cpp','RPresentationLayout.cpp','SPresentationLayout.cpp','Features.cpp','Legacy64Tests.cpp')},
+                @{Name='LegacySwitchTests'; Files=@('Engine.cpp','Legacy64.cpp','LegacySwitches.cpp','PeImage.cpp','EngineLayout.cpp','RPresentationLayout.cpp','SPresentationLayout.cpp','Features.cpp','LegacySwitchTests.cpp')},
                 @{Name='EngineProfileTests'; Files=@('EngineProfileTests.cpp','PeImage.cpp','EngineProfile.cpp','EngineLayout.cpp','RPresentationLayout.cpp','SPresentationLayout.cpp')},
                 @{Name='ConfigTests'; Files=@('ConfigTests.cpp','ProtectedRuntime.cpp') + $installSources + $featureSources; Resource=$true},
                 @{Name='ProtectedRuntimeTests'; Files=@('ProtectedRuntimeTests.cpp','ProtectedRuntime.cpp')},

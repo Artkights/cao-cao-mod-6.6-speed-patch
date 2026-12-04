@@ -239,8 +239,34 @@ int wmain(int argc, wchar_t** argv) {
         image = original;
         EngineLayout layout;
         Check(ResolveEngineLayout(image.data(), layout, base), "resolve fixture identity graph");
+        if (expected == EngineProfileId::Ccz64) {
+            bool hasAiWait = false;
+            bool hasDelayWrapperWait = false;
+            bool hasMovementWait = false;
+            for (size_t i = 0; i < layout.waitCallerCount; ++i) {
+                hasAiWait = hasAiWait || layout.waitCallers[i] == 0x433659 ||
+                    layout.waitCallers[i] == 0x4469AC || layout.waitCallers[i] == 0x457520;
+                hasDelayWrapperWait = hasDelayWrapperWait || layout.waitCallers[i] == 0x42C53C;
+                if (layout.waitCallers[i] == 0x4425C7)
+                    hasMovementWait = layout.waitKinds[i] == 0;
+            }
+            Check(layout.waitCallerCount >= 92 && layout.genericWaitCallers >= 81 &&
+                hasAiWait && hasDelayWrapperWait && hasMovementWait,
+                "6.4 covers timed presentation waits, the AI delay wrapper and the naked movement wait");
+        } else {
+            Check(layout.genericWaitCallers == 0 &&
+                layout.waitCallerCount == (expected == EngineProfileId::Ccz65 ? 16u : 17u),
+                "6.5 and 6.6 keep their exclusive caller whitelists");
+        }
         Check(layout.plan.status == EnginePlanStatus::AutoVerified && layout.plan.confidence >= 50,
             "resolved layout carries an auditable automatic patch plan");
+        {
+            // The upstream 6.4 patch never touches the range-preview tick, so
+            // no generation exposes it as a required or present site.
+            const EngineSitePlan& preview = layout.plan.sites[SitePreviewTick];
+            Check(!preview.present && !preview.required && preview.legacyAddress == 0,
+                "range-preview tick is absent from every supported patch set");
+        }
         const bool hasNativeRoute = expected != EngineProfileId::Ccz64;
         Check(layout.plan.sites[SiteDialog].present &&
             layout.plan.sites[SiteDialog].rawFileOffset != SIZE_MAX &&

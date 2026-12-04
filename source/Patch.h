@@ -1,4 +1,4 @@
-#pragma once
+﻿#pragma once
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #define _WIN32_WINNT 0x0601
@@ -6,6 +6,14 @@
 #include <commctrl.h>
 #include <stdint.h>
 #include <math.h>
+#include <string>
+
+void SetRuntimeLog(void (*log)(const wchar_t*, const std::wstring&));
+// 1.7.1: 运行期提示统一走这里，只写 diagnostics\runtime.log，不再弹窗。
+void NotifySilent(const wchar_t* event, const std::wstring& detail);
+int EffectivePhaseIndex(BYTE rawPhase);
+bool SuperWaitKindAllowed(int kind);
+bool SuperCampAllowed(BYTE camp);
 
 struct Settings {
     bool superEnabled = false;
@@ -18,7 +26,12 @@ struct Settings {
     bool gearEnabled = false;
     int gearRaw = 0;
     bool shiftKey = true;
-    WORD hotkeys[5] = {'Z', 'X', 'V', 'W', 'Q'};
+    WORD hotkeys[9] = {'Z', 'X', 'V', 'W', 'Q', 0, 0, 0, 0};
+    // 6.4 legacy optimisation()/routine() switches.  They are only consumed by
+    // the 6.4 profile and mirror the upstream v0.61 config line order.
+    bool optCheck[19] = {};
+    int optEdit[2] = {100, 50};
+    bool rouCheck[13] = {};
 };
 
 extern Settings gSettings;
@@ -34,6 +47,9 @@ void SetNativeToggleHandler(void (__cdecl* handler)());
 const wchar_t* EngineError();
 int CurrentGamePhase();
 int StageDelay(int value, int& counter);
+// Reads the engine's current health-bar / merit values (6.4 only) so a missing
+// pl_06.ini can fall back to the values the game already holds.
+bool EngineLegacyOptDefaults(int& healthBar, int& merit);
 void CommitSettings();
 bool SaveSettings();
 bool OpenConfig(HWND owner);

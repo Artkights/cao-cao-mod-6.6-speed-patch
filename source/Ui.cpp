@@ -208,7 +208,12 @@ INT_PTR CALLBACK DialogProcedure(HWND window, UINT message, WPARAM wParam, LPARA
         if (id == IDOK) { FinalizeNumbers(); return TRUE; }
         if (id == IDC_SAVE && event == BN_CLICKED) {
             FinalizeNumbers();
-            if (!SaveSettings()) MessageBoxW(window, L"配置保存失败。", L"加速补丁", MB_OK | MB_ICONERROR);
+            if (!SaveSettings()) {
+                std::wstring detail(L"caller=dialog win32=");
+                detail += std::to_wstring(GetLastError());
+                detail += L"；本次仅本局生效。";
+                NotifySilent(L"config-save-failed", detail);
+            }
             return TRUE;
         }
         if (event == EN_CHANGE || event == EN_KILLFOCUS) {

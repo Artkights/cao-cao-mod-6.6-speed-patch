@@ -63,7 +63,7 @@ const unsigned char kParamCounts[124] = {
     0,0,1,0,1,2,12,0,1,1,0,2,0,0,0,1,0,1,2,1,1,3,1,1,1,1,1,2,0,0,0,2,
     1,5,1,2,1,3,5,5,1,3,3,1,4,1,3,0,5,7,6,3,2,2,4,3,4,2,3,3,3,4,6,2,
     1,8,0,0,0,10,11,12,6,0,11,5,3,13,11,6,4,0,2,8,0,6,1,1,7,8,0,5,
-    1,2,2,0,3,0,1,3,2,3,3,2,3,1,0,4,2,8,1,1,3,1,2,8,1,2,1,5,4,5,1,2
+    1,2,2,0,3,0,1,3,2,3,3,2,3,1,1,1,2,8,1,1,3,1,2,8,1,2,1,5,4,5,1,2
 };
 
 const uint16_t kDwordMasks[124] = {
@@ -144,9 +144,11 @@ bool ParseCommand(const std::vector<unsigned char>& bytes, size_t& cursor, size_
             if (cursor >= end) return false;
             // 0x7B is the audited 6.5/Protected220 conditional extension.
             // Its CSV expression is data, so retain whitespace byte-for-byte
-            // after decoding; ordinary dialogue text keeps the legacy trim.
+            // after decoding. 0x12 option prompts also keep their line breaks:
+            // each line is one selectable option. Ordinary dialogue text keeps
+            // the legacy trim.
             std::wstring text = DecodeGbk(bytes.data() + start, cursor - start,
-                rawId != 0x7B);
+                rawId != 0x7B && rawId != 0x12);
             ++cursor;
             if (!text.empty()) result.texts.push_back(std::move(text));
         } else if ((dwordMask & (1u << slot)) != 0) {

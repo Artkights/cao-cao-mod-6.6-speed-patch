@@ -9,6 +9,7 @@
 #include <richedit.h>
 #include <algorithm>
 #include <atomic>
+#include <cmath>
 #include <cstdint>
 #include <cwctype>
 #include <memory>
@@ -29,7 +30,7 @@ constexpr UINT kGuideExport = 0x6704;
 constexpr UINT kGuideFontSize = 0x6705;
 constexpr UINT kGuideLineSpacing = 0x6706;
 
-enum class GuideFilter : int { All, Dialog, Ambush, Ai, Rewards };
+enum class GuideFilter : int { All, Story, Dialog, Duel, Status, Items };
 
 struct GuideFile {
     std::wstring path;
@@ -50,6 +51,7 @@ struct GuideActionOrigin {
     size_t offset = 0;
     size_t narrativeGroup = SIZE_MAX;
     std::vector<ScenarioCondition> conditions;
+    std::wstring mergeConditionKey;
 };
 
 struct GuideAction {
@@ -68,9 +70,15 @@ struct GuideEntry {
     GuideFilter filter = GuideFilter::All;
     std::wstring text;
     std::wstring conditionKey;
+    std::wstring mergeConditionKey;
     std::wstring prefix;
     std::vector<std::wstring> actions;
     std::vector<GuideAction> sourceActions;
+    std::wstring subject;
+    std::wstring notes;
+    std::wstring conditionText;
+    std::wstring changeText;
+    bool duel = false;
     size_t narrativeGroup = SIZE_MAX;
     bool keepWithoutResult = false;
     bool hideInAll = false;
@@ -122,19 +130,66 @@ struct GuideTaskState {
 using GuideCondition = ScenarioCondition;
 using GuideCommand = ScenarioCommand;
 
+enum class GuideVariableTriggerKind {
+    Unknown, Adjacent, Dialogue, Duel, Choice,
+    PersonAlive, PersonRetreat, PersonDeath, PersonReach,
+    Turn, Phase, Area, Complete
+};
+
+struct GuideVariableOrigin {
+    int variable = -1;
+    int32_t value = 0;
+    bool valueKnown = false;
+    int scenarioNumber = -1;
+    wchar_t scenarioKind = 0;
+    size_t event = 0;
+    size_t block = 0;
+    size_t ordinal = 0;
+    GuideVariableTriggerKind kind = GuideVariableTriggerKind::Unknown;
+    int personA = -1;
+    int personB = -1;
+    int x = -1, y = -1;
+    int x1 = -1, y1 = -1, x2 = -1, y2 = -1;
+    int turn = -1;
+    int turnMode = -1;
+    int phase = -1;
+    int camp = -1, count = -1, comparison = -1;
+    std::wstring choiceText;
+    std::wstring comment;
+    std::vector<std::wstring> speakers;
+    std::vector<ScenarioCondition> conditions;
+};
+
+struct GuideVariableIndex {
+    std::vector<GuideVariableOrigin> origins;
+    std::unordered_map<int, std::vector<size_t>> byVariable;
+};
+
+struct GuideItemFlags {
+    bool treasure = false;
+    bool auxiliary = false;
+    bool consumable = false;
+    bool known = false;
+};
+
 struct GuideContext {
     std::vector<GuideCommand> commands;
     std::vector<GuideUnit> units;
     std::unordered_map<int, std::wstring> people;
     std::unordered_map<int, std::wstring> items;
+    std::unordered_map<int, GuideItemFlags> itemFlags;
     bool namesReady = false;
     BattleResourceSnapshot resources;
     bool conditionalExtension = false;
     std::wstring sourcePath;
     std::wstring* diagnostics = nullptr;
+    int scenarioNumber = -1;
+    wchar_t scenarioKind = 0;
+    std::shared_ptr<const GuideVariableIndex> variableIndex;
     mutable std::unordered_map<int, bool> reportedMissingPeople;
     mutable std::unordered_map<int, bool> reportedMissingItems;
     mutable std::unordered_map<std::wstring, bool> reportedPointerTokens;
+    mutable std::unordered_map<int, bool> reportedVariableOrigins;
     mutable bool narrativesReady = false;
     mutable std::vector<GuideNarrativeGroup> narratives;
     mutable std::unordered_map<size_t, size_t> narrativeOwners;
@@ -500,6 +555,22 @@ BattleResourceSnapshot CaptureGuideResources(const std::wstring& root,
     return snapshot;
 }
 
+void LoadItemFlagsFromDisk(const std::wstring& path, size_t offset, int count, size_t stride,
+    int idBase, std::unordered_map<int, GuideItemFlags>& flags) {
+    std::vector<unsigned char> bytes;
+    if (!ReadFileBytes(path, bytes)) return;
+    for (int index = 0; index < count; ++index) {
+        const size_t row = offset + static_cast<size_t>(index) * stride;
+        if (row + stride > bytes.size()) break;
+        GuideItemFlags item;
+        item.treasure = (bytes[row + 0x11] & 1) != 0;
+        item.auxiliary = bytes[row + 0x11] >= 26 && bytes[row + 0x12] == 2;
+        item.consumable = bytes[row + 0x11] >= 26 && bytes[row + 0x12] == 3;
+        item.known = true;
+        flags[idBase + index] = item;
+    }
+}
+
 void LoadNames(const std::wstring& root, GuideContext& context,
     const std::atomic<bool>* cancelled = nullptr, const BattleResourceSnapshot* shared = nullptr) {
     context.conditionalExtension = gGuideConditionalExtension.load(std::memory_order_acquire);
@@ -508,6 +579,8 @@ void LoadNames(const std::wstring& root, GuideContext& context,
         if (!context.resources.people[id].empty()) context.people[static_cast<int>(id)] = context.resources.people[id];
     for (size_t id = 0; id < context.resources.items.size(); ++id)
         if (!context.resources.items[id].empty()) context.items[static_cast<int>(id)] = context.resources.items[id];
+    LoadItemFlagsFromDisk(root + L"\\Data.e5", 33164, 104, 25, 0, context.itemFlags);
+    LoadItemFlagsFromDisk(root + L"\\Star.e5", 0, 151, 25, 104, context.itemFlags);
     if (context.diagnostics) {
         *context.diagnostics += context.sourcePath + L": resource-snapshot process=" +
             std::to_wstring(context.resources.processGeneration) + L" generation=" +
@@ -675,6 +748,11 @@ void AddUnique(std::vector<std::wstring>& values, const std::wstring& value) {
     if (!value.empty() && std::find(values.begin(), values.end(), value) == values.end()) values.push_back(value);
 }
 
+template <typename T>
+void AddUnique(std::vector<T>& values, const T& value) {
+    if (std::find(values.begin(), values.end(), value) == values.end()) values.push_back(value);
+}
+
 bool IsKnownPersonName(const GuideContext& context, const std::wstring& name) {
     if (name.empty()) return false;
     for (const auto& person : context.people) if (person.second == name) return true;
@@ -736,7 +814,942 @@ std::wstring WhenLead(const std::wstring& conditions) {
 
 std::wstring AfterLead(const std::wstring& conditions) {
     return conditions + (EndsWith(conditions, L"前") || EndsWith(conditions, L"开始") ||
-        EndsWith(conditions, L"回合") ? L"，" : L"后，");
+        EndsWith(conditions, L"回合") || EndsWith(conditions, L"后") ? L"，" : L"后，");
+}
+
+std::wstring GuidePersonDisplay(const GuideContext& context, int id) {
+    std::wstring name = PersonName(context, id);
+    if (name.empty() || name == L"空") name = ConditionPersonName(context, id);
+    return name;
+}
+
+const GuideCondition* FindGuideCondition(const std::vector<GuideCondition>& conditions, unsigned id) {
+    for (const GuideCondition& condition : conditions)
+        if (condition.id == id) return &condition;
+    return nullptr;
+}
+
+bool HasAdjacentCondition(const std::vector<GuideCondition>& conditions) {
+    return std::any_of(conditions.begin(), conditions.end(),
+        [](const GuideCondition& condition) { return condition.id == 0x2E; });
+}
+
+bool HasDirectNarrativeTrigger(const std::vector<GuideCondition>& conditions) {
+    for (const GuideCondition& condition : conditions) {
+        if (condition.id == 0x2E || condition.id == 0x25 || condition.id == 0x26 ||
+            condition.id == 0x36) return true;
+    }
+    return false;
+}
+
+bool IsGuideTestCondition(unsigned id) {
+    switch (id) {
+    case 0x04: case 0x05: case 0x12: case 0x13:
+    case 0x25: case 0x26: case 0x2E: case 0x36:
+    case 0x3F: case 0x40: case 0x41: case 0x42:
+    case 0x6E: case 0x79: case 0x7B:
+        return true;
+    default:
+        return false;
+    }
+}
+
+std::vector<GuideCondition> TopLevelEventConditions(const GuideContext& context,
+    size_t event, bool includeAdjacency) {
+    std::vector<GuideCondition> result;
+    for (const GuideCommand& command : context.commands) {
+        if (command.event != event || command.block != command.event) continue;
+        if (!IsGuideTestCondition(command.id)) continue;
+        if (!includeAdjacency && command.id == 0x2E) continue;
+        result.push_back({command.id, command.values, command.texts});
+    }
+    std::stable_sort(result.begin(), result.end(), [](const GuideCondition& left,
+        const GuideCondition& right) {
+        if (left.id != right.id) return left.id < right.id;
+        if (left.values != right.values) return left.values < right.values;
+        return left.texts < right.texts;
+    });
+    result.erase(std::unique(result.begin(), result.end(), [](const GuideCondition& left,
+        const GuideCondition& right) {
+        return left.id == right.id && left.values == right.values && left.texts == right.texts;
+    }), result.end());
+    return result;
+}
+
+std::wstring GuideChoiceText(const std::wstring& raw, int branch) {
+    if (raw.empty()) return {};
+    std::vector<std::wstring> options;
+    size_t start = 0;
+    while (start <= raw.size()) {
+        const size_t end = raw.find(L'\n', start);
+        std::wstring line = raw.substr(start, end == std::wstring::npos ? std::wstring::npos : end - start);
+        while (!line.empty() && (line.back() == L'\r' || line.back() == L' ')) line.pop_back();
+        while (!line.empty() && line.front() == L' ') line.erase(line.begin());
+        if (!line.empty()) options.push_back(std::move(line));
+        if (end == std::wstring::npos) break;
+        start = end + 1;
+    }
+    if (options.empty()) return {};
+    if (branch >= 1 && branch <= static_cast<int>(options.size())) return options[branch - 1];
+    if (branch <= 0 && options.size() == 1) return options.front();
+    return {};
+}
+
+std::wstring ChoiceConditionText(const std::vector<GuideCondition>& conditions) {
+    const GuideCondition* text = FindGuideCondition(conditions, 0x12);
+    const GuideCondition* branch = FindGuideCondition(conditions, 0x13);
+    const bool ask = FindGuideCondition(conditions, 0x04) != nullptr;
+    if (!text && !branch && !ask) return {};
+    const auto quoted = [](const std::wstring& choice) {
+        if (choice.size() >= 2 && choice.front() == L'「' && choice.back() == L'」') return choice;
+        return L"「" + choice + L"」";
+    };
+    if (text && !text->texts.empty()) {
+        const int value = branch && !branch->values.empty() ? branch->values[0] : -1;
+        const std::wstring choice = GuideChoiceText(text->texts[0], value);
+        if (!choice.empty()) return L"选择" + quoted(choice);
+        if (text->texts[0].find(L'\n') == std::wstring::npos)
+            return L"选择" + quoted(text->texts[0]);
+    }
+    if (branch && !branch->values.empty())
+        return L"选择第 " + std::to_wstring(branch->values[0]) + L" 项";
+    return L"选择";
+}
+
+bool ParseGuideVariableTest(const GuideCondition& condition, std::vector<int>& left,
+    std::vector<int>& right) {
+    left.clear();
+    right.clear();
+    const std::vector<int32_t>& values = condition.values;
+    size_t cursor = 0;
+    const auto read = [&](std::vector<int>& output) {
+        if (cursor >= values.size()) return false;
+        const int count = values[cursor++];
+        if (count < 0 || count > 4096 ||
+            cursor + static_cast<size_t>(count) > values.size()) return false;
+        for (int i = 0; i < count; ++i) output.push_back(values[cursor++]);
+        return true;
+    };
+    if (!read(left)) return false;
+    if (cursor < values.size() && !read(right)) return false;
+    return cursor == values.size();
+}
+
+std::wstring GuideOriginCampName(int camp) {
+    static const wchar_t* names[] = {
+        L"我军", L"友军", L"敌军", L"援军", L"我军及友军", L"敌军及援军", L"全部部队"
+    };
+    return camp >= 0 && camp < static_cast<int>(_countof(names)) ? names[camp] : std::wstring();
+}
+
+std::wstring DescribeGuideVariableOrigin(const GuideContext& context,
+    const GuideVariableOrigin& origin) {
+    if (origin.kind == GuideVariableTriggerKind::Unknown && !origin.comment.empty())
+        return origin.comment;
+    const std::wstring first = GuidePersonDisplay(context, origin.personA);
+    const std::wstring second = GuidePersonDisplay(context, origin.personB);
+    switch (origin.kind) {
+    case GuideVariableTriggerKind::Duel:
+        if (!first.empty() && !second.empty()) return L"触发" + first + L"与" + second + L"单挑";
+        return L"触发单挑";
+    case GuideVariableTriggerKind::Dialogue:
+        if (origin.speakers.size() >= 2)
+            return L"触发" + origin.speakers[0] + L"与" + origin.speakers[1] + L"对话";
+        if (origin.speakers.size() == 1) return L"触发" + origin.speakers[0] + L"对话";
+        return L"触发对话";
+    case GuideVariableTriggerKind::Choice:
+        if (origin.choiceText.empty()) return L"选择";
+        if (origin.choiceText.size() >= 2 && origin.choiceText.front() == L'「' &&
+            origin.choiceText.back() == L'」') return L"选择" + origin.choiceText;
+        return L"选择「" + origin.choiceText + L"」";
+    case GuideVariableTriggerKind::PersonAlive:
+        return first.empty() ? std::wstring() : first + L"存活";
+    case GuideVariableTriggerKind::PersonRetreat:
+        return first.empty() ? std::wstring() : first + L"撤退";
+    case GuideVariableTriggerKind::PersonDeath:
+        return first.empty() ? std::wstring() : first + L"死亡";
+    case GuideVariableTriggerKind::PersonReach:
+        if (first.empty() || origin.x < 0 || origin.y < 0) return {};
+        return first + L"到达（" + std::to_wstring(origin.x) + L"，" +
+            std::to_wstring(origin.y) + L"）";
+    case GuideVariableTriggerKind::Adjacent:
+        if (first.empty() || second.empty()) return {};
+        return first + L"与" + second + L"相邻";
+    case GuideVariableTriggerKind::Turn:
+        if (origin.turn < 0) return {};
+        if (origin.turnMode == 0) return L"第 " + std::to_wstring(origin.turn) + L" 回合开始";
+        if (origin.turnMode == 1) return L"第 " + std::to_wstring(origin.turn) + L" 回合前";
+        return L"第 " + std::to_wstring(origin.turn) + L" 回合";
+    case GuideVariableTriggerKind::Phase:
+        if (origin.phase == 0) return L"我军阶段开始";
+        if (origin.phase == 1) return L"友军阶段开始";
+        if (origin.phase == 2) return L"敌军阶段开始";
+        return {};
+    case GuideVariableTriggerKind::Area:
+        if (!first.empty() && origin.x1 >= 0 && origin.y1 >= 0 && origin.x2 >= 0 && origin.y2 >= 0)
+            return first + L"进入（" + std::to_wstring(origin.x1) + L"，" +
+                std::to_wstring(origin.y1) + L"）至（" + std::to_wstring(origin.x2) +
+                L"，" + std::to_wstring(origin.y2) + L"）区域";
+        if (origin.camp >= 0 && origin.count >= 0) {
+            static const wchar_t* comparisons[] = {L"不少于", L"少于", L"等于"};
+            const int comparison = origin.comparison >= 0 && origin.comparison <= 2 ?
+                origin.comparison : 0;
+            return L"战场上的" + GuideOriginCampName(origin.camp) + L"数量" +
+                comparisons[comparison] + std::to_wstring(origin.count);
+        }
+        return {};
+    case GuideVariableTriggerKind::Complete:
+        return L"完成本关";
+    default:
+        return {};
+    }
+}
+
+std::wstring GuideVariableOriginKey(const GuideVariableOrigin& origin) {
+    return std::to_wstring(origin.variable) + L"|" + std::to_wstring(origin.scenarioNumber) +
+        L"|" + std::to_wstring(static_cast<int>(origin.scenarioKind)) + L"|" +
+        std::to_wstring(origin.event) + L"|" + std::to_wstring(origin.block) + L"|" +
+        std::to_wstring(static_cast<int>(origin.kind)) + L"|" +
+        std::to_wstring(origin.personA) + L"|" + std::to_wstring(origin.personB) + L"|" +
+        std::to_wstring(origin.x) + L"|" + std::to_wstring(origin.y) + L"|" +
+        std::to_wstring(origin.x1) + L"|" + std::to_wstring(origin.y1) + L"|" +
+        std::to_wstring(origin.x2) + L"|" + std::to_wstring(origin.y2) + L"|" +
+        std::to_wstring(origin.turn) + L"|" + std::to_wstring(origin.turnMode) + L"|" +
+        std::to_wstring(origin.phase) + L"|" + std::to_wstring(origin.camp) + L"|" +
+        std::to_wstring(origin.count) + L"|" + std::to_wstring(origin.comparison) + L"|" +
+        std::to_wstring(origin.value) + L"|" + std::to_wstring(origin.valueKnown ? 1 : 0) +
+        L"|" + origin.choiceText;
+}
+
+void FinalizeGuideVariableIndex(GuideVariableIndex& index) {
+    std::vector<GuideVariableOrigin> unique;
+    unique.reserve(index.origins.size());
+    std::unordered_map<std::wstring, bool> seen;
+    for (GuideVariableOrigin& origin : index.origins) {
+        const std::wstring key = GuideVariableOriginKey(origin);
+        if (!seen.emplace(key, true).second) continue;
+        unique.push_back(std::move(origin));
+    }
+    index.origins = std::move(unique);
+    index.byVariable.clear();
+    for (size_t i = 0; i < index.origins.size(); ++i)
+        index.byVariable[index.origins[i].variable].push_back(i);
+}
+
+bool ResolveGuideVariableCondition(const GuideContext& context, int variable,
+    bool hasExpectedValue, int32_t expectedValue, const GuideCommand* source,
+    bool allowCrossScenario, std::wstring& text, std::wstring& canonicalKey,
+    bool allowSameEventOrigin = false) {
+    text.clear();
+    canonicalKey.clear();
+    if (!context.variableIndex || variable < 0) return false;
+    const auto found = context.variableIndex->byVariable.find(variable);
+    if (found == context.variableIndex->byVariable.end()) return false;
+    bool hasSameScenarioWrite = false;
+    if (context.scenarioNumber >= 0) {
+        for (size_t index : found->second)
+            if (context.variableIndex->origins[index].scenarioNumber == context.scenarioNumber) {
+                hasSameScenarioWrite = true;
+                break;
+            }
+    }
+    std::vector<const GuideVariableOrigin*> candidates;
+    for (size_t index : found->second) {
+        const GuideVariableOrigin& origin = context.variableIndex->origins[index];
+        if (context.scenarioNumber >= 0 && origin.scenarioNumber > context.scenarioNumber) continue;
+        if (!allowSameEventOrigin && source && context.scenarioNumber >= 0 &&
+            origin.scenarioNumber == context.scenarioNumber &&
+            origin.scenarioKind == context.scenarioKind && origin.event == source->event) continue;
+        if (hasExpectedValue && origin.valueKnown && origin.value != expectedValue) continue;
+        candidates.push_back(&origin);
+    }
+    if (context.scenarioNumber >= 0) {
+        if (hasSameScenarioWrite) {
+            std::vector<const GuideVariableOrigin*> narrowed;
+            for (const GuideVariableOrigin* origin : candidates)
+                if (origin->scenarioNumber == context.scenarioNumber) narrowed.push_back(origin);
+            candidates.swap(narrowed);
+        } else {
+            if (!allowCrossScenario) return false;
+            int onlyNumber = -1000000;
+            for (const GuideVariableOrigin* origin : candidates) {
+                if (onlyNumber < -999999) onlyNumber = origin->scenarioNumber;
+                else if (origin->scenarioNumber != onlyNumber) return false;
+            }
+            if (onlyNumber < 0 || onlyNumber >= context.scenarioNumber) return false;
+        }
+    }
+    if (candidates.empty()) {
+        if (context.diagnostics && context.reportedVariableOrigins.emplace(variable, true).second)
+            *context.diagnostics += context.sourcePath + L": variable-origin-unresolved: var=" +
+                std::to_wstring(variable) + L"\n";
+        return false;
+    }
+    std::vector<std::wstring> descriptions;
+    for (const GuideVariableOrigin* origin : candidates) {
+        const std::wstring description = DescribeGuideVariableOrigin(context, *origin);
+        if (!description.empty() && std::find(descriptions.begin(), descriptions.end(), description) ==
+            descriptions.end()) descriptions.push_back(description);
+    }
+    if (descriptions.empty()) return false;
+    if (descriptions.size() > 1) {
+        if (candidates.size() != 1) {
+            if (context.diagnostics && context.reportedVariableOrigins.emplace(variable, true).second)
+                *context.diagnostics += context.sourcePath + L": variable-origin-ambiguous: var=" +
+                    std::to_wstring(variable) + L" origins=" + std::to_wstring(candidates.size()) + L"\n";
+            return false;
+        }
+        descriptions.resize(1);
+    }
+    const GuideVariableOrigin* chosen = nullptr;
+    for (const GuideVariableOrigin* origin : candidates) {
+        if (DescribeGuideVariableOrigin(context, *origin) == descriptions.front()) {
+            chosen = origin;
+            break;
+        }
+    }
+    if (!chosen) return false;
+    text = descriptions.front();
+    if (context.scenarioNumber >= 0 && chosen->scenarioNumber >= 0 &&
+        chosen->scenarioNumber != context.scenarioNumber) {
+        text = L"第 " + std::wstring(chosen->scenarioNumber < 10 ? L"0" : L"") +
+            std::to_wstring(chosen->scenarioNumber) + L" 关" + text;
+    }
+    canonicalKey = L"#var:" + std::to_wstring(chosen->scenarioNumber) + L":" +
+        std::to_wstring(static_cast<int>(chosen->scenarioKind)) + L":" +
+        std::to_wstring(chosen->event) + L":" + std::to_wstring(static_cast<int>(chosen->kind)) +
+        L":" + std::to_wstring(chosen->personA) + L":" + std::to_wstring(chosen->personB) +
+        L":" + std::to_wstring(chosen->x) + L":" + std::to_wstring(chosen->y) +
+        L":" + chosen->choiceText;
+    return true;
+}
+
+std::wstring VariableDisplayText(const GuideContext& context, int variable) {
+    std::wstring text = L"变量" + std::to_wstring(variable);
+    if (context.variableIndex) {
+        const auto found = context.variableIndex->byVariable.find(variable);
+        if (found != context.variableIndex->byVariable.end()) {
+            for (size_t index : found->second) {
+                const GuideVariableOrigin& origin = context.variableIndex->origins[index];
+                if (!origin.valueKnown) continue;
+                if (origin.value != 0) text += L"+" + std::to_wstring(origin.value);
+                break;
+            }
+        }
+    }
+    return text;
+}
+
+std::wstring VariableListText(const GuideContext& context, const std::vector<int>& variables,
+    const wchar_t* separator) {
+    std::wstring text;
+    for (int variable : variables) {
+        if (!text.empty()) text += separator;
+        text += VariableDisplayText(context, variable);
+    }
+    return text;
+}
+
+std::wstring UnresolvedVariableText(const GuideContext& context,
+    const GuideCondition& condition) {
+    if (condition.id == 0x05) {
+        std::vector<int> left;
+        std::vector<int> right;
+        if (!ParseGuideVariableTest(condition, left, right)) return L"变量条件";
+        const std::wstring leftText = VariableListText(context, left, L"、");
+        const std::wstring rightText = VariableListText(context, right, L"、");
+        if (!leftText.empty() && !rightText.empty()) {
+            if (left.size() == 1 && right.size() == 1) return leftText + L"=" + rightText;
+            return L"变量[" + leftText + L"]与变量[" + rightText + L"]比较";
+        }
+        return leftText.empty() ? rightText : leftText;
+    }
+    if (condition.id == 0x79 && condition.values.size() >= 5) {
+        std::wstring text = L"变量" + std::to_wstring(condition.values[1]);
+        if ((condition.values[2] == 0 || condition.values[2] == 1) && condition.values[4] != 0)
+            text += L"+" + std::to_wstring(condition.values[4]);
+        return text;
+    }
+    return L"变量条件";
+}
+
+bool VariableWrittenInEvent(const GuideContext& context, int variable, size_t event) {
+    if (!context.variableIndex || variable < 0) return false;
+    const auto found = context.variableIndex->byVariable.find(variable);
+    if (found == context.variableIndex->byVariable.end()) return false;
+    for (size_t index : found->second) {
+        const GuideVariableOrigin& origin = context.variableIndex->origins[index];
+        if (origin.event == event && origin.scenarioNumber == context.scenarioNumber &&
+            origin.scenarioKind == context.scenarioKind) return true;
+    }
+    return false;
+}
+
+std::wstring DuelSelfKey(int first, int second) {
+    if (first < 0 || second < 0) return {};
+    if (first > second) std::swap(first, second);
+    return L"duel:" + std::to_wstring(first) + L":" + std::to_wstring(second);
+}
+
+std::wstring DuelSelfKey(const GuideCommand& duel) {
+    if (duel.values.size() < 2) return {};
+    return DuelSelfKey(duel.values[0], duel.values[1]);
+}
+
+std::wstring DialogueSelfKey(std::vector<std::wstring> speakers) {
+    if (speakers.size() != 2) return {};
+    std::sort(speakers.begin(), speakers.end());
+    return L"talk:" + speakers[0] + L"|" + speakers[1];
+}
+
+std::wstring OriginSelfKey(const GuideVariableOrigin& origin) {
+    if (origin.kind == GuideVariableTriggerKind::Duel)
+        return DuelSelfKey(origin.personA, origin.personB);
+    if (origin.kind == GuideVariableTriggerKind::Dialogue)
+        return DialogueSelfKey(origin.speakers);
+    return {};
+}
+
+bool VariableOnlyMatchesSelf(const GuideContext& context, int variable,
+    const std::wstring& selfKey) {
+    if (selfKey.empty() || variable < 0 || !context.variableIndex) return false;
+    const auto found = context.variableIndex->byVariable.find(variable);
+    if (found == context.variableIndex->byVariable.end()) return false;
+    bool matched = false;
+    for (size_t index : found->second) {
+        const std::wstring key = OriginSelfKey(context.variableIndex->origins[index]);
+        if (key.empty() || key != selfKey) return false;
+        matched = true;
+    }
+    return matched;
+}
+
+std::wstring VariableComparisonText(const GuideContext& context,
+    const GuideCondition& condition, const GuideCommand* source, bool allowCrossScenario,
+    bool skipSameEventVariables, const std::wstring& selfKey = std::wstring()) {
+    std::vector<int> left, right;
+    if (!ParseGuideVariableTest(condition, left, right)) return L"变量条件";
+    struct Side {
+        bool external = false;
+        std::vector<int> vars;
+        std::vector<std::wstring> descriptions;
+        std::vector<int> unresolved;
+    };
+    const auto collect = [&](const std::vector<int>& variables, Side& side) {
+        for (int variable : variables) {
+            if (VariableOnlyMatchesSelf(context, variable, selfKey)) continue;
+            if (skipSameEventVariables && source &&
+                VariableWrittenInEvent(context, variable, source->event)) continue;
+            side.external = true;
+            side.vars.push_back(variable);
+            std::wstring part, canonical;
+            if (ResolveGuideVariableCondition(context, variable, false, 0, source,
+                allowCrossScenario, part, canonical, !skipSameEventVariables))
+                AddUnique(side.descriptions, part);
+            else
+                side.unresolved.push_back(variable);
+        }
+    };
+    Side leftSide, rightSide;
+    collect(left, leftSide);
+    collect(right, rightSide);
+    if (!leftSide.external && !rightSide.external) return {};
+    // Script opcode 0x05 is an AND of two variable lists: every variable in
+    // the first list must be non-zero, and every variable in the second list
+    // must be zero.  Rendering both lists as positive events produced
+    // impossible text such as "我军阶段开始且敌军阶段开始"; the cleared side
+    // must stay explicitly negative.
+    const bool anyDescription = !leftSide.descriptions.empty() ||
+        !rightSide.descriptions.empty();
+    // A variable origin only records where the flag was written.  On the
+    // positive side it therefore means "the phase already happened", not
+    // "that phase starts now"; keep it distinct from a direct 0x40 trigger.
+    const auto positiveText = [](const std::wstring& description) {
+        static const std::wstring phase = L"阶段开始";
+        if (description.size() > phase.size() &&
+            description.compare(description.size() - phase.size(), phase.size(), phase) == 0)
+            return L"已进入" + description.substr(0, description.size() - phase.size()) + L"阶段";
+        static const std::wstring turn = L"回合开始";
+        if (description.size() > turn.size() &&
+            description.compare(description.size() - turn.size(), turn.size(), turn) == 0)
+            return description.substr(0, description.size() - 2) + L"已开始";
+        return description;
+    };
+    const auto sideText = [&](const Side& side, bool cleared) {
+        std::wstring text;
+        for (const std::wstring& description : side.descriptions) {
+            if (cleared && std::find(leftSide.descriptions.begin(),
+                leftSide.descriptions.end(), description) != leftSide.descriptions.end())
+                continue;
+            std::wstring part = cleared ? description + L"未发生" : positiveText(description);
+            if (!text.empty()) text += L"且";
+            text += part;
+        }
+        if (!anyDescription) {
+            for (int variable : side.vars) {
+                std::wstring part = L"变量" + std::to_wstring(variable);
+                if (cleared) part += L"为0";
+                if (!text.empty()) text += L"且";
+                text += part;
+            }
+        }
+        return text;
+    };
+    std::wstring text = sideText(leftSide, false);
+    const std::wstring cleared = sideText(rightSide, true);
+    if (!cleared.empty()) {
+        if (!text.empty()) text += L"且";
+        text += cleared;
+    }
+    return text;
+}
+
+std::wstring RawGuideConditionPart(const GuideCondition& condition) {
+    std::wstring key = L"[" + std::to_wstring(condition.id) + L":";
+    for (int32_t value : condition.values) key += std::to_wstring(value) + L",";
+    for (const std::wstring& text : condition.texts)
+        key += L"t" + std::to_wstring(text.size()) + L":" + text;
+    return key + L"]";
+}
+
+std::wstring GuideConditionMergeKey(const GuideContext& context,
+    const std::vector<GuideCondition>& conditions, const GuideCommand* source) {
+    std::wstring key = L"#event:" + std::to_wstring(source ? source->event : 0) + L"|";
+    const bool allowCross = !HasDirectNarrativeTrigger(conditions);
+    for (const GuideCondition& condition : conditions) {
+        if (condition.id == 0x05) {
+            std::vector<int> left, right;
+            if (!ParseGuideVariableTest(condition, left, right) ||
+                (!left.empty() && !right.empty())) {
+                // A two-sided comparison is identified by its actual variable
+                // pair.  Concatenating both origins would merge unrelated
+                // comparisons into one key.
+                key += RawGuideConditionPart(condition);
+                continue;
+            }
+            std::wstring resolved;
+            for (int variable : left.empty() ? right : left) {
+                std::wstring part, canonical;
+                if (ResolveGuideVariableCondition(context, variable, false, 0, source,
+                    allowCross, part, canonical)) resolved += canonical;
+            }
+            key += resolved.empty() ? RawGuideConditionPart(condition) : resolved;
+        } else if (condition.id == 0x79 && condition.values.size() >= 5) {
+            std::wstring part, canonical;
+            const bool constant = condition.values[2] == 0 || condition.values[2] == 1;
+            if (ResolveGuideVariableCondition(context, condition.values[1], constant,
+                condition.values[4], source, allowCross, part, canonical)) {
+                key += canonical;
+            } else {
+                key += RawGuideConditionPart(condition);
+            }
+        } else {
+            key += RawGuideConditionPart(condition);
+        }
+    }
+    return key;
+}
+
+void EventRetreatOrDeath(const GuideContext& context, size_t event, int personId,
+    bool& death, bool& retreat) {
+    death = false;
+    retreat = false;
+    for (const GuideCommand& command : context.commands) {
+        if (command.id != 0x53 || command.event != event || command.values.size() < 8) continue;
+        int target = -1;
+        if (command.values[0] == 0) {
+            target = command.values[1];
+        } else if (command.values[0] == 1) {
+            const GuideUnit* unit = UnitByBattlefieldNumber(context, command.values[2]);
+            if (unit) target = unit->id;
+        }
+        if (target < 0) continue;
+        bool matches = target == personId;
+        if (personId == 1025) matches = SideForPerson(context, target) == PersonSide::Friendly;
+        else if (personId == 1026) matches = SideForPerson(context, target) == PersonSide::Enemy;
+        if (!matches) continue;
+        if (command.values[7] != 0) death = true;
+        else retreat = true;
+    }
+}
+
+std::wstring RetreatOrDeathConditionText(const GuideContext& context,
+    const GuideCommand* source, int id, const std::wstring& person) {
+    if (source) {
+        bool death = false;
+        bool retreat = false;
+        EventRetreatOrDeath(context, source->event, id, death, retreat);
+        if (death) return person + L"死亡";
+        if (retreat) return person + L"撤退";
+    }
+    return RetreatConditionText(context, id);
+}
+
+bool ParseGuideIndexName(const wchar_t* name, wchar_t& kind, int& number) {
+    if (!name || (name[0] != L'R' && name[0] != L'r' && name[0] != L'S' && name[0] != L's') ||
+        name[1] != L'_') return false;
+    const wchar_t* cursor = name + 2;
+    int parsed = 0;
+    int digits = 0;
+    while (iswdigit(*cursor) && digits < 4) {
+        parsed = parsed * 10 + (*cursor - L'0');
+        ++cursor;
+        ++digits;
+    }
+    if (!digits || parsed > 999 || _wcsicmp(cursor, L".eex") != 0) return false;
+    kind = static_cast<wchar_t>(towupper(name[0]));
+    number = parsed;
+    return true;
+}
+
+struct GuideIndexFile {
+    std::wstring path;
+    wchar_t kind = 0;
+    int number = -1;
+    uint64_t size = 0;
+    uint64_t write = 0;
+};
+
+bool CollectGuideIndexFiles(const std::wstring& root, std::vector<GuideIndexFile>& files) {
+    files.clear();
+    const wchar_t* patterns[] = {L"R_*.eex", L"S_*.eex"};
+    const wchar_t kinds[] = {L'R', L'S'};
+    for (size_t pattern = 0; pattern < _countof(patterns); ++pattern) {
+        const std::wstring path = root + L"\\RS\\" + patterns[pattern];
+        WIN32_FIND_DATAW data = {};
+        HANDLE find = FindFirstFileW(path.c_str(), &data);
+        if (find == INVALID_HANDLE_VALUE) {
+            const DWORD code = GetLastError();
+            if (code == ERROR_FILE_NOT_FOUND || code == ERROR_PATH_NOT_FOUND) continue;
+            return false;
+        }
+        do {
+            if (data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
+            wchar_t kind = 0;
+            int number = -1;
+            if (!ParseGuideIndexName(data.cFileName, kind, number) || kind != kinds[pattern]) continue;
+            GuideIndexFile file;
+            file.path = root + L"\\RS\\" + data.cFileName;
+            file.kind = kind;
+            file.number = number;
+            file.size = (static_cast<uint64_t>(data.nFileSizeHigh) << 32) | data.nFileSizeLow;
+            file.write = (static_cast<uint64_t>(data.ftLastWriteTime.dwHighDateTime) << 32) |
+                data.ftLastWriteTime.dwLowDateTime;
+            files.push_back(std::move(file));
+        } while (FindNextFileW(find, &data));
+        FindClose(find);
+    }
+    std::sort(files.begin(), files.end(), [](const GuideIndexFile& left, const GuideIndexFile& right) {
+        if (left.number != right.number) return left.number < right.number;
+        return left.kind < right.kind;
+    });
+    return true;
+}
+
+uint64_t GuideIndexSignature(const std::vector<GuideIndexFile>& files) {
+    uint64_t hash = 1469598103934665603ull;
+    const auto mix = [&](uint64_t value) {
+        hash ^= value;
+        hash *= 1099511628211ull;
+    };
+    for (const GuideIndexFile& file : files) {
+        for (wchar_t ch : file.path) mix(static_cast<uint64_t>(ch));
+        mix(file.size);
+        mix(file.write);
+        mix(static_cast<uint64_t>(file.number));
+        mix(static_cast<uint64_t>(file.kind));
+    }
+    return hash;
+}
+
+int GuideBattlefieldPerson(const std::vector<GuideCommand>& commands, int number) {
+    if (number < 0) return -1;
+    if (number >= 20 && number < 40) {
+        for (const GuideCommand& command : commands) {
+            if (command.id != 0x46 || command.values.size() != 11u * 20u) continue;
+            const size_t base = static_cast<size_t>(number - 20) * 11u;
+            if (base < command.values.size()) return command.values[base];
+        }
+    }
+    if (number >= 60 && number < 140) {
+        for (const GuideCommand& command : commands) {
+            if (command.id != 0x47 || command.values.size() != 12u * 80u) continue;
+            const size_t base = static_cast<size_t>(number - 60) * 12u;
+            if (base < command.values.size()) return command.values[base];
+        }
+    }
+    int slot = 0;
+    for (const GuideCommand& command : commands) {
+        if (command.id != 0x4B || command.values.empty()) continue;
+        if (slot == number) return command.values[0];
+        ++slot;
+    }
+    return -1;
+}
+
+struct GuideIndexNarrative {
+    bool hasDuel = false;
+    int duelA = -1;
+    int duelB = -1;
+    size_t firstDuel = SIZE_MAX;
+    bool hasDialogue = false;
+    size_t firstDialogue = SIZE_MAX;
+    std::vector<std::wstring> speakers;
+    std::unordered_map<int, bool> death;
+};
+
+bool IsGuideIndexDialogue(unsigned id) {
+    return id == 0x14 || id == 0x15 || id == 0x16 || id == 0x63 || id == 0x69;
+}
+
+void CollectGuideIndexNarrative(const GuideContext& namesContext,
+    const std::vector<const GuideCommand*>& commands, const std::vector<GuideCommand>& all,
+    GuideIndexNarrative& narrative) {
+    for (const GuideCommand* pointer : commands) {
+        const GuideCommand& command = *pointer;
+        if (command.id == 0x68 && command.values.size() >= 2) {
+            narrative.hasDuel = true;
+            narrative.duelA = command.values[0];
+            narrative.duelB = command.values[1];
+            if (narrative.firstDuel == SIZE_MAX) narrative.firstDuel = command.ordinal;
+        } else if (IsGuideIndexDialogue(command.id)) {
+            narrative.hasDialogue = true;
+            if (narrative.firstDialogue == SIZE_MAX) narrative.firstDialogue = command.ordinal;
+            if (command.id == 0x15 && command.values.size() >= 2) {
+                AddUnique(narrative.speakers, PersonReferenceName(namesContext, command, 0, command.values[0]));
+                AddUnique(narrative.speakers, PersonReferenceName(namesContext, command, 1, command.values[1]));
+            }
+            for (const std::wstring& speaker : ExtractSpeakers(namesContext, command))
+                AddUnique(narrative.speakers, speaker);
+        } else if (command.id == 0x53 && command.values.size() >= 8) {
+            int target = -1;
+            if (command.values[0] == 0) target = command.values[1];
+            else if (command.values[0] == 1) target = GuideBattlefieldPerson(all, command.values[2]);
+            if (target >= 0) {
+                const bool death = command.values[7] != 0;
+                auto found = narrative.death.find(target);
+                if (found == narrative.death.end()) narrative.death[target] = death;
+                else found->second = found->second || death;
+            }
+        }
+    }
+}
+
+bool DecodeGuideVariableWrite(const GuideCommand& command, int& variable,
+    bool& valueKnown, int32_t& value) {
+    variable = -1;
+    valueKnown = false;
+    value = 0;
+    const auto& values = command.values;
+    if (command.id == 0x0B) {
+        if (values.size() < 2) return false;
+        variable = values[0];
+        value = values[1];
+        valueKnown = true;
+    } else if (command.id == 0x78) {
+        if (values.size() < 4 || values[1] != 0 || (values[2] != 0 && values[2] != 1)) return false;
+        variable = values[0];
+        value = values[3];
+        valueKnown = true;
+    } else if (command.id == 0x77) {
+        if (values.size() < 5 || values[0] != 2) return false;
+        variable = values[1];
+        if (values[2] < 3 && values[3] == 0) {
+            value = values[4];
+            valueKnown = true;
+        }
+    } else {
+        return false;
+    }
+    return variable >= 0 && variable < 4096;
+}
+
+std::wstring CleanGuideComment(const std::wstring& raw) {
+    std::wstring text;
+    for (size_t i = 0; i < raw.size(); ++i) {
+        if (raw[i] == L'[' && i + 1 < raw.size() && raw[i + 1] == L'C') {
+            i += 2;
+            while (i < raw.size() &&
+                ((raw[i] >= L'0' && raw[i] <= L'9') ||
+                 (raw[i] >= L'A' && raw[i] <= L'Z') ||
+                 (raw[i] >= L'a' && raw[i] <= L'z'))) ++i;
+            if (i < raw.size() && raw[i] == L']') ++i;
+            --i;
+            continue;
+        }
+        if (raw[i] == L'\r' || raw[i] == L'\n') break;
+        if (raw[i] >= L' ') text += raw[i];
+    }
+    while (!text.empty() && text.front() == L' ') text.erase(text.begin());
+    while (!text.empty() && text.back() == L' ') text.pop_back();
+    if (text.size() > 24) text.resize(24);
+    return text;
+}
+
+void BuildGuideVariableIndexFromCommands(const std::vector<GuideCommand>& commands,
+    wchar_t scenarioKind, int scenarioNumber, const GuideContext& namesContext,
+    GuideVariableIndex& index) {
+    std::unordered_map<size_t, std::vector<const GuideCommand*>> events;
+    for (const GuideCommand& command : commands) events[command.event].push_back(&command);
+    for (auto& entry : events) {
+        const std::vector<const GuideCommand*>& eventCommands = entry.second;
+        GuideIndexNarrative narrative;
+        CollectGuideIndexNarrative(namesContext, eventCommands, commands, narrative);
+        std::wstring currentChoice;
+        std::wstring pendingComment;
+        int currentBranch = -1;
+        for (const GuideCommand* pointer : eventCommands) {
+            const GuideCommand& command = *pointer;
+            if (command.id == 0x02 || command.id == 0x15 || command.id == 0x16) {
+                for (const std::wstring& text : command.texts) {
+                    const std::wstring cleaned = CleanGuideComment(text);
+                    if (!cleaned.empty()) pendingComment = cleaned;
+                }
+                continue;
+            }
+            if (command.id == 0x12 && !command.texts.empty()) {
+                currentChoice = command.texts[0];
+                currentBranch = -1;
+            } else if (command.id == 0x13 && !command.values.empty()) {
+                currentBranch = command.values[0];
+            }
+            int variable = -1;
+            bool valueKnown = false;
+            int32_t value = 0;
+            if (!DecodeGuideVariableWrite(command, variable, valueKnown, value)) continue;
+            GuideVariableOrigin origin;
+            origin.variable = variable;
+            origin.value = value;
+            origin.valueKnown = valueKnown;
+            origin.scenarioKind = scenarioKind;
+            origin.scenarioNumber = scenarioNumber;
+            origin.event = command.event;
+            origin.block = command.block;
+            origin.ordinal = command.ordinal;
+            origin.conditions = command.conditions;
+            origin.comment = pendingComment;
+            const bool duelBefore = narrative.firstDuel != SIZE_MAX &&
+                narrative.firstDuel < command.ordinal;
+            const bool dialogueBefore = narrative.firstDialogue != SIZE_MAX &&
+                narrative.firstDialogue < command.ordinal;
+            const GuideCondition* adjacent = FindGuideCondition(command.conditions, 0x2E);
+            const GuideCondition* status = FindGuideCondition(command.conditions, 0x36);
+            const GuideCondition* reach = FindGuideCondition(command.conditions, 0x25);
+            const GuideCondition* area = FindGuideCondition(command.conditions, 0x26);
+            const GuideCondition* turn = FindGuideCondition(command.conditions, 0x3F);
+            const GuideCondition* phase = FindGuideCondition(command.conditions, 0x40);
+            const GuideCondition* camp = FindGuideCondition(command.conditions, 0x41);
+            const GuideCondition* complete = FindGuideCondition(command.conditions, 0x42);
+            const GuideCondition* choiceText = FindGuideCondition(command.conditions, 0x12);
+            const GuideCondition* choiceBranch = FindGuideCondition(command.conditions, 0x13);
+            const bool choice = choiceText || choiceBranch ||
+                FindGuideCondition(command.conditions, 0x04) != nullptr;
+            if (adjacent && adjacent->values.size() >= 2) {
+                origin.personA = adjacent->values[0];
+                origin.personB = adjacent->values[1];
+                if (duelBefore || narrative.hasDuel) {
+                    origin.kind = GuideVariableTriggerKind::Duel;
+                    if (narrative.duelA >= 0) origin.personA = narrative.duelA;
+                    if (narrative.duelB >= 0) origin.personB = narrative.duelB;
+                } else if (dialogueBefore || narrative.hasDialogue) {
+                    origin.kind = GuideVariableTriggerKind::Dialogue;
+                    origin.speakers = narrative.speakers;
+                } else {
+                    origin.kind = GuideVariableTriggerKind::Adjacent;
+                }
+            } else if (status && status->values.size() >= 4 && status->values[1] == 7) {
+                origin.personA = status->values[0];
+                if ((status->values[2] == 0 && status->values[3] == 2) ||
+                    (status->values[2] == 1 && status->values[3] == 1)) {
+                    const auto fate = narrative.death.find(origin.personA);
+                    origin.kind = fate != narrative.death.end() && fate->second ?
+                        GuideVariableTriggerKind::PersonDeath : GuideVariableTriggerKind::PersonRetreat;
+                } else if (status->values[2] == 1 && status->values[3] == 0) {
+                    origin.kind = GuideVariableTriggerKind::PersonAlive;
+                }
+            } else if (reach && reach->values.size() >= 3) {
+                origin.kind = GuideVariableTriggerKind::PersonReach;
+                origin.personA = reach->values[0];
+                origin.x = reach->values[1];
+                origin.y = reach->values[2];
+            } else if (area && area->values.size() >= 5) {
+                origin.kind = GuideVariableTriggerKind::Area;
+                origin.personA = area->values[0];
+                origin.x1 = area->values[1];
+                origin.y1 = area->values[2];
+                origin.x2 = area->values[3];
+                origin.y2 = area->values[4];
+            } else if (choice) {
+                origin.kind = GuideVariableTriggerKind::Choice;
+                int branch = choiceBranch && !choiceBranch->values.empty() ?
+                    choiceBranch->values[0] : currentBranch;
+                const std::wstring raw = choiceText && !choiceText->texts.empty() ?
+                    choiceText->texts[0] : currentChoice;
+                origin.choiceText = GuideChoiceText(raw, branch);
+            } else if (duelBefore || narrative.hasDuel) {
+                origin.kind = GuideVariableTriggerKind::Duel;
+                origin.personA = narrative.duelA;
+                origin.personB = narrative.duelB;
+            } else if (dialogueBefore || narrative.hasDialogue) {
+                origin.kind = GuideVariableTriggerKind::Dialogue;
+                origin.speakers = narrative.speakers;
+            } else if (turn && turn->values.size() >= 2) {
+                origin.kind = GuideVariableTriggerKind::Turn;
+                origin.turn = turn->values[0];
+                origin.turnMode = turn->values[1];
+            } else if (phase && !phase->values.empty()) {
+                origin.kind = GuideVariableTriggerKind::Phase;
+                origin.phase = phase->values[0];
+            } else if (camp && camp->values.size() >= 4) {
+                origin.kind = GuideVariableTriggerKind::Area;
+                origin.camp = camp->values[0];
+                origin.count = camp->values[1];
+                origin.comparison = camp->values[2];
+            } else if (complete) {
+                origin.kind = GuideVariableTriggerKind::Complete;
+            }
+            if (origin.kind == GuideVariableTriggerKind::Unknown && origin.comment.empty()) continue;
+            index.origins.push_back(std::move(origin));
+        }
+    }
+}
+
+std::shared_ptr<GuideVariableIndex> BuildGuideVariableIndex(const std::wstring& root,
+    const GuideContext& namesContext, const std::atomic<bool>* cancelled) {
+    auto index = std::make_shared<GuideVariableIndex>();
+    std::vector<GuideIndexFile> files;
+    if (!CollectGuideIndexFiles(root, files)) return index;
+    for (const GuideIndexFile& file : files) {
+        if (cancelled && cancelled->load()) return index;
+        std::vector<unsigned char> bytes;
+        std::vector<GuideCommand> commands;
+        if (!ReadFileBytes(file.path, bytes) || !ParseEex(bytes, commands, cancelled)) continue;
+        BuildGuideVariableIndexFromCommands(commands, file.kind, file.number, namesContext, *index);
+    }
+    FinalizeGuideVariableIndex(*index);
+    return index;
+}
+
+void EnsureGuideVariableIndex(const std::wstring& root, GuideContext& context,
+    const std::atomic<bool>* cancelled) {
+    static std::mutex lock;
+    static std::wstring cachedRoot;
+    static uint64_t cachedSignature = 0;
+    static std::shared_ptr<const GuideVariableIndex> cached;
+    std::vector<GuideIndexFile> files;
+    if (!CollectGuideIndexFiles(root, files)) return;
+    const uint64_t signature = GuideIndexSignature(files);
+    std::lock_guard<std::mutex> guard(lock);
+    if (cached && cachedRoot == root && cachedSignature == signature) {
+        context.variableIndex = cached;
+        return;
+    }
+    std::shared_ptr<GuideVariableIndex> index = BuildGuideVariableIndex(root, context, cancelled);
+    if (!index || (cancelled && cancelled->load())) return;
+    cachedRoot = root;
+    cachedSignature = signature;
+    cached = index;
+    context.variableIndex = cached;
 }
 
 std::wstring PolicyName(int value) {
@@ -825,14 +1838,24 @@ bool RenderConditionalExtension(const GuideContext& context, const GuideConditio
 }
 
 bool RenderConditions(const GuideContext& context, const std::vector<GuideCondition>& conditions,
-    std::wstring& text, bool& simpleAdjacent, std::pair<int, int>& adjacentPeople) {
+    std::wstring& text, bool& simpleAdjacent, std::pair<int, int>& adjacentPeople,
+    const GuideCommand* source = nullptr, bool allowCrossScenario = true,
+    bool skipSameEventVariables = true, const std::wstring& selfKey = std::wstring()) {
     if (conditions.empty()) return false;
     std::vector<std::wstring> parts;
+    const auto addPart = [&](std::wstring part) {
+        if (!part.empty() && std::find(parts.begin(), parts.end(), part) == parts.end())
+            parts.push_back(std::move(part));
+    };
+    const std::wstring choiceText = ChoiceConditionText(conditions);
+    const bool allowCross = allowCrossScenario && !HasDirectNarrativeTrigger(conditions);
+    bool choiceAdded = false;
     simpleAdjacent = conditions.size() == 1 && conditions[0].id == 0x2E;
     adjacentPeople = {-1, -1};
     int minimumTurn = -1;
     int beforeTurn = -1;
-    int exactTurn = -1;
+    std::vector<int> exactTurns;
+    std::vector<int> phases;
     for (const GuideCondition& condition : conditions) {
         const std::vector<int32_t>& values = condition.values;
         if (condition.id == 0x7B) {
@@ -840,26 +1863,26 @@ bool RenderConditions(const GuideContext& context, const std::vector<GuideCondit
             if (!RenderConditionalExtension(context, condition, extended)) {
                 extended = L"满足尚未解析的扩展条件（0x7B）";
             }
-            parts.push_back(std::move(extended));
+            addPart(std::move(extended));
         } else if (condition.id == 0x2E && values.size() >= 2) {
             const std::wstring first = PersonReferenceName(context, condition, 0, values[0]);
             const std::wstring second = PersonReferenceName(context, condition, 1, values[1]);
             if (first.empty() || second.empty()) return false;
-            parts.push_back(first + L"与" + second + L"相邻");
+            addPart(first + L"与" + second + L"相邻");
             adjacentPeople = {values[0], values[1]};
         } else if (condition.id == 0x25 && values.size() >= 3) {
             const std::wstring person = PersonReferenceName(context, condition, 0, values[0]);
             if (person.empty() || values[1] < 0 || values[2] < 0) return false;
-            parts.push_back(person + L"到达（" + std::to_wstring(values[1]) + L"，" +
+            addPart(person + L"到达（" + std::to_wstring(values[1]) + L"，" +
                 std::to_wstring(values[2]) + L"）");
         } else if (condition.id == 0x26 && values.size() >= 5) {
             const std::wstring person = PersonReferenceName(context, condition, 0, values[0]);
             if (person.empty()) return false;
             for (size_t i = 1; i < 5; ++i) if (values[i] < 0) return false;
             if (values[1] == 0 && values[2] == 0 && values[3] == 99 && values[4] == 99)
-                parts.push_back(person + L"在场");
+                addPart(person + L"在场");
             else
-                parts.push_back(person + L"进入（" + std::to_wstring(values[1]) + L"，" +
+                addPart(person + L"进入（" + std::to_wstring(values[1]) + L"，" +
                     std::to_wstring(values[2]) + L"）至（" + std::to_wstring(values[3]) + L"，" +
                     std::to_wstring(values[4]) + L"）区域");
         } else if (condition.id == 0x36 && values.size() >= 4) {
@@ -868,29 +1891,49 @@ bool RenderConditions(const GuideContext& context, const std::vector<GuideCondit
             const wchar_t* attributeName = GuideAbilityName(attribute);
             if (person.empty() || !attributeName ||
                 comparison < 0 || comparison > 2) return false;
-            if (attribute == 7 && amount == 0 && comparison == 2) {
-                const std::wstring retreat = RetreatConditionText(context, values[0]);
-                if (retreat.empty()) return false;
-                parts.push_back(retreat);
+            if (attribute == 7 && ((amount == 0 && comparison == 2) ||
+                (amount == 1 && comparison == 1))) {
+                const std::wstring fate = RetreatOrDeathConditionText(context, source, values[0], person);
+                if (fate.empty()) return false;
+                addPart(fate);
+            } else if (attribute == 7 && amount == 1 && comparison == 0) {
+                addPart(person + L"存活");
             } else {
                 static const wchar_t* comparisons[] = {L"不低于", L"低于", L"等于"};
-                parts.push_back(person + attributeName + comparisons[comparison] + L" " +
+                addPart(person + attributeName + comparisons[comparison] + L" " +
                     std::to_wstring(amount));
             }
+        } else if (condition.id == 0x04 || condition.id == 0x12 || condition.id == 0x13) {
+            if (!choiceAdded && !choiceText.empty()) addPart(choiceText);
+            choiceAdded = true;
+        } else if (condition.id == 0x05) {
+            const std::wstring comparison = VariableComparisonText(context, condition,
+                source, allowCross, skipSameEventVariables, selfKey);
+            if (!comparison.empty()) addPart(comparison);
+        } else if (condition.id == 0x79 && values.size() >= 5) {
+            if (VariableOnlyMatchesSelf(context, values[1], selfKey)) continue;
+            if (skipSameEventVariables && source &&
+                VariableWrittenInEvent(context, values[1], source->event)) continue;
+            const bool constant = values[2] == 0 || values[2] == 1;
+            std::wstring part, canonical;
+            if (!ResolveGuideVariableCondition(context, values[1], constant, values[4],
+                source, allowCross, part, canonical, !skipSameEventVariables)) {
+                addPart(UnresolvedVariableText(context, condition));
+                continue;
+            }
+            addPart(part);
         } else if (condition.id == 0x3F && values.size() >= 2) {
             if (values[0] < 1 || values[0] > 999) return false;
             if (values[1] == 0) minimumTurn = std::max(minimumTurn, values[0]);
             else if (values[1] == 1) beforeTurn = beforeTurn < 0 ? values[0] : std::min(beforeTurn, values[0]);
-            else if (values[1] == 2) {
-                if (exactTurn >= 0 && exactTurn != values[0]) return false;
-                exactTurn = values[0];
-            }
+            else if (values[1] == 2) AddUnique(exactTurns, values[0]);
             else return false;
         } else if (condition.id == 0x40 && !values.empty()) {
-            if (values[0] == 0) parts.push_back(L"我军阶段开始");
-            else if (values[0] == 1) parts.push_back(L"友军阶段开始");
-            else if (values[0] == 2) parts.push_back(L"敌军阶段开始");
-            else return false;
+            if (values[0] < 0 || values[0] > 2) return false;
+            AddUnique(phases, values[0]);
+        } else if (condition.id == 0x6E && !values.empty()) {
+            if (values[0] < 0 || values[0] > 100) return false;
+            addPart(L"概率 " + std::to_wstring(values[0]) + L"%");
         } else if (condition.id == 0x41 && values.size() >= 4) {
             static const wchar_t* camps[] = {
                 L"我军", L"友军", L"敌军", L"援军", L"我军及友军", L"敌军及援军", L"全部部队"
@@ -899,7 +1942,7 @@ bool RenderConditions(const GuideContext& context, const std::vector<GuideCondit
             if (camp < 0 || camp >= static_cast<int>(_countof(camps)) || count < 0 ||
                 comparison < 0 || comparison > 2 || (scope != 0 && scope != 1)) return false;
             if (scope == 0 && (camp == 2 || camp == 5) && count == 0 && comparison == 2) {
-                parts.push_back(L"全灭敌军");
+                addPart(L"全灭敌军");
             } else {
                 static const wchar_t* comparisons[] = {L"不少于", L"少于", L"等于"};
                 std::wstring area = L"战场上的";
@@ -910,24 +1953,50 @@ bool RenderConditions(const GuideContext& context, const std::vector<GuideCondit
                         L"）至（" + std::to_wstring(values[6]) + L"，" + std::to_wstring(values[7]) +
                         L"）区域内的";
                 }
-                parts.push_back(area + camps[camp] + L"数量" + comparisons[comparison] +
+                addPart(area + camps[camp] + L"数量" + comparisons[comparison] +
                     std::to_wstring(count));
             }
         } else if (condition.id == 0x42) {
-            parts.push_back(L"完成本关");
+            addPart(L"完成本关");
         } else {
             return false;
         }
     }
-    if (exactTurn >= 0) {
-        if ((minimumTurn >= 0 && exactTurn < minimumTurn) || (beforeTurn >= 0 && exactTurn >= beforeTurn))
-            return false;
-        parts.push_back(L"第 " + std::to_wstring(exactTurn) + L" 回合");
-    } else {
-        if (minimumTurn >= 0 && beforeTurn >= 0 && minimumTurn >= beforeTurn) return false;
-        if (minimumTurn >= 0) parts.push_back(L"第 " + std::to_wstring(minimumTurn) + L" 回合开始");
-        if (beforeTurn >= 0) parts.push_back(L"第 " + std::to_wstring(beforeTurn) + L" 回合前");
+    if (!phases.empty()) {
+        const wchar_t* names[] = {L"我军阶段开始", L"友军阶段开始", L"敌军阶段开始"};
+        std::wstring combined;
+        for (int phase : phases) {
+            if (!combined.empty()) combined += L"且";
+            combined += names[phase];
+        }
+        if (phases.size() > 1 && !parts.empty()) combined = L"（" + combined + L"）";
+        addPart(combined);
     }
+    std::vector<int> validExactTurns;
+    for (int turn : exactTurns) {
+        if ((minimumTurn >= 0 && turn < minimumTurn) || (beforeTurn >= 0 && turn >= beforeTurn))
+            continue;
+        validExactTurns.push_back(turn);
+    }
+    if (!validExactTurns.empty()) {
+        if (validExactTurns.size() == 1) {
+            addPart(L"第 " + std::to_wstring(validExactTurns.front()) + L" 回合");
+        } else {
+            std::wstring combined;
+            for (int turn : validExactTurns) {
+                if (!combined.empty()) combined += L"且";
+                combined += L"第 " + std::to_wstring(turn) + L" 回合";
+            }
+            if (!parts.empty()) combined = L"（" + combined + L"）";
+            addPart(combined);
+        }
+    } else {
+        if (!exactTurns.empty()) return false;
+        if (minimumTurn >= 0 && beforeTurn >= 0 && minimumTurn >= beforeTurn) return false;
+        if (minimumTurn >= 0) addPart(L"第 " + std::to_wstring(minimumTurn) + L" 回合开始");
+        if (beforeTurn >= 0) addPart(L"第 " + std::to_wstring(beforeTurn) + L" 回合前");
+    }
+    parts.erase(std::unique(parts.begin(), parts.end()), parts.end());
     if (parts.empty()) return false;
     text = parts[0];
     for (size_t i = 1; i < parts.size(); ++i) text += L"且" + parts[i];
@@ -996,18 +2065,22 @@ GuideActionOrigin GuideOrigin(const GuideContext& context, const GuideCommand& c
     const auto owner = context.narrativeOwners.find(command.ordinal);
     return {context.sourcePath, command.scene, command.event, command.block,
         command.ordinal, command.offset,
-        owner == context.narrativeOwners.end() ? SIZE_MAX : owner->second, command.conditions};
+        owner == context.narrativeOwners.end() ? SIZE_MAX : owner->second, command.conditions,
+        GuideConditionMergeKey(context, command.conditions, &command)};
 }
 
 void AddActionEntry(GuideResult& result, GuideFilter filter, const std::wstring& conditionKey,
     const std::wstring& prefix, const std::wstring& action,
     const GuideContext* context = nullptr, const GuideCommand* command = nullptr) {
     if (conditionKey.empty() || prefix.empty() || action.empty()) return;
+    const std::wstring mergeConditionKey = context && command ?
+        GuideConditionMergeKey(*context, command->conditions, command) : conditionKey;
     // Source actions stay separate until dialogue ownership is known. Equal
     // condition text does not establish execution order or branch identity.
     for (GuideEntry& entry : result.entries) {
         if (command || !entry.sourceActions.empty()) continue;
-        if (entry.filter != filter || entry.conditionKey != conditionKey || entry.prefix != prefix) continue;
+        if (entry.filter != filter || entry.mergeConditionKey != mergeConditionKey ||
+            entry.prefix != prefix) continue;
         if (std::find(entry.actions.begin(), entry.actions.end(), action) == entry.actions.end())
             entry.actions.push_back(action);
         entry.text = prefix + JoinGuideActions(entry.actions) + L"。";
@@ -1016,6 +2089,7 @@ void AddActionEntry(GuideResult& result, GuideFilter filter, const std::wstring&
     GuideEntry entry;
     entry.filter = filter;
     entry.conditionKey = conditionKey;
+    entry.mergeConditionKey = mergeConditionKey;
     entry.prefix = prefix;
     entry.actions.push_back(action);
     if (context && command) entry.sourceActions.push_back({action, GuideOrigin(*context, *command)});
@@ -1168,67 +2242,306 @@ void EnsureGuideNarratives(const GuideContext& context) {
     }
 }
 
+std::wstring GuideSpeakerSubject(const std::vector<std::wstring>& speakers) {
+    if (speakers.size() >= 2) return speakers[0] + L"-" + speakers[1];
+    if (speakers.size() == 1) return speakers[0];
+    return {};
+}
+
+std::vector<std::wstring> GuideEventSpeakers(const GuideContext& context, size_t event) {
+    std::vector<std::wstring> speakers;
+    for (const GuideCommand& command : context.commands) {
+        if (command.event != event) continue;
+        if (command.id == 0x15 && command.values.size() >= 2) {
+            AddUnique(speakers, PersonReferenceName(context, command, 0, command.values[0]));
+            AddUnique(speakers, PersonReferenceName(context, command, 1, command.values[1]));
+        } else if (IsGuideIndexDialogue(command.id)) {
+            for (const std::wstring& speaker : ExtractSpeakers(context, command))
+                AddUnique(speakers, speaker);
+        }
+    }
+    return speakers;
+}
+
+bool GuideSpeakersArePair(const std::vector<std::wstring>& speakers) {
+    size_t named = 0;
+    for (const std::wstring& speaker : speakers)
+        if (!speaker.empty()) ++named;
+    return named >= 2;
+}
+
+bool GuideSubjectIsPair(const std::wstring& subject) {
+    const size_t dash = subject.find(L'-');
+    return dash != std::wstring::npos && dash > 0 && dash + 1 < subject.size();
+}
+
+std::wstring GuideEventSpeakerSubject(const GuideContext& context, size_t event) {
+    return GuideSpeakerSubject(GuideEventSpeakers(context, event));
+}
+
+std::wstring GuideDuelSubject(const GuideContext& context, const GuideCommand& duel) {
+    if (duel.values.size() < 2) return {};
+    const std::wstring first = PersonReferenceName(context, duel, 0, duel.values[0]);
+    const std::wstring second = PersonReferenceName(context, duel, 1, duel.values[1]);
+    if (first.empty() || second.empty()) return {};
+    return first + L"-" + second;
+}
+
+std::wstring NarrativeTriggerText(const GuideContext& context, size_t groupIndex,
+    const GuideCommand* preferredDuel = nullptr) {
+    if (groupIndex >= context.narratives.size()) return {};
+    const GuideNarrativeGroup& group = context.narratives[groupIndex];
+    const GuideCommand* duel = preferredDuel;
+    if (!duel && !group.duels.empty()) duel = group.duels.front();
+    if (duel) {
+        const std::wstring subject = GuideDuelSubject(context, *duel);
+        if (!subject.empty()) return L"触发" + subject + L"的单挑";
+    }
+    if (group.hasDialog) {
+        std::wstring subject = GuideSpeakerSubject(group.speakers);
+        if (subject.empty() && group.first)
+            subject = GuideEventSpeakerSubject(context, group.first->event);
+        if (!subject.empty()) return L"触发" + subject + L"的对话";
+        return L"触发对话";
+    }
+    return {};
+}
+
+std::wstring RenderConditionListText(const GuideContext& context,
+    const std::vector<GuideCondition>& conditions, const GuideCommand* source,
+    bool itemStyle, bool skipSameEventVariables) {
+    if (conditions.empty()) return {};
+    std::wstring raw;
+    bool simpleAdjacent = false;
+    std::pair<int, int> adjacent;
+    if (!RenderConditions(context, conditions, raw, simpleAdjacent, adjacent, source,
+        true, skipSameEventVariables)) return {};
+    if (itemStyle && (raw.find(L"到达") != std::wstring::npos ||
+        raw.find(L"进入") != std::wstring::npos)) return raw;
+    if (EndsWith(raw, L"回合") || EndsWith(raw, L"开始") || EndsWith(raw, L"前")) return raw;
+    return raw + L"后";
+}
+
+std::wstring TopLevelConditionText(const GuideContext& context, const GuideCommand& command,
+    bool itemStyle) {
+    const std::vector<GuideCondition> conditions =
+        TopLevelEventConditions(context, command.event, false);
+    if (conditions.empty()) return {};
+    const std::wstring text = RenderConditionListText(context, conditions, &command,
+        itemStyle, true);
+    return text.empty() ? L"满足其他事件条件后" : text;
+}
+
+std::wstring InheritedCommandConditionText(const GuideContext& context,
+    const GuideCommand& command, size_t groupIndex, bool itemStyle) {
+    std::wstring text = RenderConditionListText(context, command.conditions, &command,
+        itemStyle, false);
+    if (!text.empty()) return text;
+    if (groupIndex >= context.narratives.size()) return {};
+    const GuideNarrativeGroup& group = context.narratives[groupIndex];
+    if (!group.first) return {};
+    return RenderConditionListText(context, group.first->conditions, group.first,
+        itemStyle, false);
+}
+
+std::wstring ChapterConditionText(const GuideContext& context, const GuideCommand& command,
+    bool itemStyle) {
+    EnsureGuideNarratives(context);
+    size_t groupIndex = SIZE_MAX;
+    const auto owner = context.narrativeOwners.find(command.ordinal);
+    if (owner != context.narrativeOwners.end()) groupIndex = owner->second;
+    if (groupIndex != SIZE_MAX) {
+        const GuideNarrativeGroup& group = context.narratives[groupIndex];
+        if (group.first && group.first->ordinal < command.ordinal) {
+            const std::wstring trigger = NarrativeTriggerText(context, groupIndex);
+            bool paired = !group.duels.empty() || GuideSpeakersArePair(group.speakers);
+            if (!paired && group.speakers.empty())
+                paired = GuideSpeakersArePair(GuideEventSpeakers(context, group.first->event));
+            if (!trigger.empty() && paired && HasAdjacentCondition(group.first->conditions))
+                return trigger + L"后";
+        }
+    }
+    const std::wstring inherited = InheritedCommandConditionText(context, command,
+        groupIndex, itemStyle);
+    if (!inherited.empty()) return inherited;
+    const std::wstring text = TopLevelConditionText(context, command, itemStyle);
+    return text.empty() ? L"战斗开始时" : text;
+}
+
+std::wstring JoinChapterConditionChange(const std::wstring& condition,
+    const std::wstring& change) {
+    if (condition == L"战斗开始时") return condition + L"，" + change;
+    return condition + L"：" + change;
+}
+
+std::wstring ConditionSubjectText(const std::wstring& subject) {
+    std::wstring text = subject;
+    for (wchar_t& ch : text) if (ch == L'-') ch = L'与';
+    return text;
+}
+
+void RemoveConditionPhrase(std::wstring& text, const std::wstring& phrase) {
+    if (phrase.empty()) return;
+    for (size_t at = text.find(phrase); at != std::wstring::npos; at = text.find(phrase)) {
+        size_t begin = at;
+        size_t end = at + phrase.size();
+        if (end < text.size() && text.compare(end, 1, L"且") == 0) end += 1;
+        else if (begin > 0 && text.compare(begin - 1, 1, L"且") == 0) begin -= 1;
+        text.erase(begin, end - begin);
+    }
+}
+
+void AddChapterEntry(GuideResult& result, GuideFilter filter, const GuideContext& context,
+    const GuideCommand& command, const std::wstring& conditionText, std::wstring change) {
+    if (change.empty()) return;
+    for (GuideEntry& entry : result.entries) {
+        if (entry.filter != filter || entry.conditionText != conditionText) continue;
+        if (entry.changeText == change || entry.changeText.find(change) != std::wstring::npos) return;
+        if (filter == GuideFilter::Items &&
+            entry.changeText.compare(0, 2, L"获得") == 0 && change.compare(0, 2, L"获得") == 0) {
+            entry.changeText = L"获得" + entry.changeText.substr(2) + L"、" + change.substr(2);
+        } else {
+            entry.changeText += L"；" + change;
+        }
+        entry.text = JoinChapterConditionChange(entry.conditionText, entry.changeText);
+        entry.sourceActions.push_back({change, GuideOrigin(context, command)});
+        return;
+    }
+    GuideEntry entry;
+    entry.filter = filter;
+    entry.conditionText = conditionText;
+    entry.changeText = std::move(change);
+    entry.text = JoinChapterConditionChange(entry.conditionText, entry.changeText);
+    entry.conditionKey = ConditionKey(command.event, command.conditions);
+    entry.mergeConditionKey = GuideConditionMergeKey(context, command.conditions, &command);
+    entry.sourceActions.push_back({entry.changeText, GuideOrigin(context, command)});
+    result.entries.push_back(std::move(entry));
+}
+
 void AddDialogEntries(const GuideContext& context, GuideResult& result) {
     EnsureGuideNarratives(context);
+    std::vector<size_t> eventOrder;
+    std::unordered_map<size_t, std::vector<size_t>> groupsByEvent;
     for (size_t index = 0; index < context.narratives.size(); ++index) {
         const GuideNarrativeGroup& group = context.narratives[index];
-        if (!group.first) continue;
-        const GuideCommand& first = *group.first;
-        std::wstring conditions;
+        if (!group.first || !HasAdjacentCondition(group.first->conditions)) continue;
+        const size_t event = group.first->event;
+        if (groupsByEvent.find(event) == groupsByEvent.end()) eventOrder.push_back(event);
+        groupsByEvent[event].push_back(index);
+    }
+    for (size_t event : eventOrder) {
+        const std::vector<size_t>& groupIndices = groupsByEvent[event];
+        if (groupIndices.empty()) continue;
+        const GuideNarrativeGroup& firstGroup = context.narratives[groupIndices.front()];
+        if (!firstGroup.first) continue;
+        const GuideCommand& first = *firstGroup.first;
+        std::wstring notes;
         bool simpleAdjacent = false;
         std::pair<int, int> adjacent;
-        const bool rendered = RenderConditions(context, first.conditions, conditions, simpleAdjacent, adjacent);
+        std::vector<GuideCondition> noteConditions = first.conditions;
+        noteConditions.erase(std::remove_if(noteConditions.begin(), noteConditions.end(),
+            [](const GuideCondition& condition) { return condition.id == 0x2E; }),
+            noteConditions.end());
+        if (!noteConditions.empty())
+            RenderConditions(context, noteConditions, notes, simpleAdjacent, adjacent,
+                &first, true, false);
+        std::vector<std::pair<const GuideCommand*, size_t>> duels;
+        for (size_t index : groupIndices) {
+            for (const GuideCommand* duel : context.narratives[index].duels)
+                duels.push_back({duel, index});
+        }
+        if (!duels.empty()) {
+            for (const auto& item : duels) {
+                const GuideCommand& duel = *item.first;
+                const std::wstring subject = GuideDuelSubject(context, duel);
+                if (subject.empty()) continue;
+                std::wstring duelNotes;
+                bool duelAdjacent = false;
+                std::pair<int, int> duelAdjacentPeople;
+                if (!noteConditions.empty())
+                    RenderConditions(context, noteConditions, duelNotes, duelAdjacent,
+                        duelAdjacentPeople, &first, true, false, DuelSelfKey(duel));
+                RemoveConditionPhrase(duelNotes,
+                    L"触发" + ConditionSubjectText(subject) + L"单挑未发生");
+                GuideEntry entry;
+                entry.filter = GuideFilter::Duel;
+                entry.duel = true;
+                entry.subject = subject;
+                entry.notes = duelNotes;
+                entry.text = subject + (duelNotes.empty() ? L"" : L"（" + duelNotes + L"）");
+                entry.narrativeGroup = item.second;
+                entry.conditionKey = ConditionKey(duel.event, duel.conditions);
+                entry.mergeConditionKey = GuideConditionMergeKey(context, duel.conditions, &duel);
+                entry.sourceActions.push_back({subject, GuideOrigin(context, duel)});
+                result.entries.push_back(std::move(entry));
+            }
+            continue;
+        }
+        const std::vector<std::wstring> eventSpeakers = GuideEventSpeakers(context, event);
+        bool paired = GuideSpeakersArePair(eventSpeakers);
+        std::wstring subject = GuideSpeakerSubject(eventSpeakers);
+        if (!paired) {
+            for (size_t index : groupIndices) {
+                const std::vector<std::wstring>& groupSpeakers = context.narratives[index].speakers;
+                if (!GuideSpeakersArePair(groupSpeakers)) {
+                    if (subject.empty()) subject = GuideSpeakerSubject(groupSpeakers);
+                    continue;
+                }
+                subject = GuideSpeakerSubject(groupSpeakers);
+                paired = true;
+                break;
+            }
+        }
+        if (!paired || subject.empty() || !GuideSubjectIsPair(subject)) continue;
+        std::wstring dialogNotes = notes;
+        const size_t dash = subject.find(L'-');
+        if (!noteConditions.empty() && dash != std::wstring::npos) {
+            bool dialogAdjacent = false;
+            std::pair<int, int> dialogAdjacentPeople;
+            const std::vector<std::wstring> pair = {
+                subject.substr(0, dash), subject.substr(dash + 1)
+            };
+            RenderConditions(context, noteConditions, dialogNotes, dialogAdjacent,
+                dialogAdjacentPeople, &first, true, false, DialogueSelfKey(pair));
+        }
+        RemoveConditionPhrase(dialogNotes,
+            L"触发" + ConditionSubjectText(subject) + L"对话未发生");
         GuideEntry entry;
         entry.filter = GuideFilter::Dialog;
-        entry.narrativeGroup = index;
-        entry.keepWithoutResult = !group.duels.empty();
+        entry.subject = subject;
+        entry.notes = dialogNotes;
+        entry.text = subject + (dialogNotes.empty() ? L"" : L"（" + dialogNotes + L"）");
+        entry.narrativeGroup = groupIndices.front();
         entry.conditionKey = ConditionKey(first.event, first.conditions);
-        entry.prefix = rendered ? (simpleAdjacent ? conditions + L"后，" : WhenLead(conditions)) :
-            RewardPrefix(context, first, true);
-        if (group.hasDialog) entry.actions.push_back(simpleAdjacent ? L"触发对话" :
-            (group.speakers.empty() ? L"触发对话" : JoinNames(group.speakers) + L"触发对话"));
-        for (const GuideCommand* duel : group.duels) {
-            const std::wstring left = PersonReferenceName(context, *duel, 0, duel->values[0]);
-            const std::wstring right = PersonReferenceName(context, *duel, 1, duel->values[1]);
-            if (left.empty() || right.empty()) continue;
-            const bool matching = simpleAdjacent &&
-                ((adjacent.first == duel->values[0] && adjacent.second == duel->values[1]) ||
-                 (adjacent.first == duel->values[1] && adjacent.second == duel->values[0]));
-            entry.actions.push_back(matching ? L"触发单挑" : left + L"与" + right + L"单挑");
-        }
-        if (entry.actions.empty()) continue;
-        entry.sourceActions.push_back({entry.actions.front(), GuideOrigin(context, first)});
-        entry.text = entry.prefix + JoinGuideActions(entry.actions) + L"。";
+        entry.mergeConditionKey = GuideConditionMergeKey(context, first.conditions, &first);
+        entry.sourceActions.push_back({subject, GuideOrigin(context, first)});
         result.entries.push_back(std::move(entry));
     }
 }
 
 void AddAmbushEntries(const GuideContext& context, GuideResult& result) {
     struct AmbushGroup {
-        std::wstring conditionKey;
-        std::wstring conditions;
+        std::wstring conditionText;
+        const GuideCommand* first = nullptr;
         std::vector<const GuideUnit*> units;
     };
     std::vector<AmbushGroup> groups;
     for (const GuideCommand& command : context.commands) {
         if (command.id != 0x4C || command.values.size() < 3) continue;
-        std::wstring conditions;
-        bool simpleAdjacent = false;
-        std::pair<int, int> adjacent;
-        if (!RenderConditions(context, command.conditions, conditions, simpleAdjacent, adjacent)) continue;
         std::vector<const GuideUnit*> matches;
         for (const GuideUnit& unit : context.units) {
             if (unit.camp != GuideUnit::Camp::Enemy || !unit.hidden) continue;
             if ((command.values[0] == 0 && unit.id == command.values[1]) ||
-                (command.values[0] == 1 && unit.battlefieldNumber == command.values[2])) matches.push_back(&unit);
+                (command.values[0] == 1 && unit.battlefieldNumber == command.values[2]))
+                matches.push_back(&unit);
         }
         if (matches.empty()) continue;
-        const std::wstring conditionKey = ConditionKey(command.event, command.conditions);
+        const std::wstring conditionText = ChapterConditionText(context, command, false);
         auto group = std::find_if(groups.begin(), groups.end(), [&](const AmbushGroup& item) {
-            return item.conditionKey == conditionKey && item.conditions == conditions;
+            return item.conditionText == conditionText;
         });
         if (group == groups.end()) {
-            groups.push_back({conditionKey, conditions, {}});
+            groups.push_back({conditionText, &command, {}});
             group = groups.end() - 1;
         }
         for (const GuideUnit* unit : matches)
@@ -1237,10 +2550,11 @@ void AddAmbushEntries(const GuideContext& context, GuideResult& result) {
     }
     for (const AmbushGroup& group : groups) {
         const std::wstring positions = PositionSummary(group.units);
-        if (positions.empty()) continue;
-        const std::wstring count = std::to_wstring(group.units.size()) + L" 支";
-        AddEntry(result, GuideFilter::Ambush,
-            WhenLead(group.conditions) + count + L"隐藏敌军在" + positions + L"出现。");
+        if (positions.empty() || !group.first) continue;
+        const std::wstring change = std::to_wstring(group.units.size()) +
+            L" 支隐藏敌军在" + positions + L"出现";
+        AddChapterEntry(result, GuideFilter::Status, context, *group.first,
+            group.conditionText, change);
     }
 }
 
@@ -1505,8 +2819,8 @@ void AddAiEntries(const GuideContext& context, GuideResult& result) {
                 });
             if (priorDialogue) GuideDiagnostic(context, command, L"ai-narrative-order-or-path-unproven");
         }
-        AddActionEntry(result, GuideFilter::Ai, ConditionKey(command.event, command.conditions),
-            RewardPrefix(context, command, true), change.action, &context, &command);
+        AddChapterEntry(result, GuideFilter::Status, context, command,
+            ChapterConditionText(context, command, false), change.action);
     }
 }
 
@@ -1625,19 +2939,20 @@ std::wstring RewardPrefix(const GuideContext& context, const GuideCommand& comma
     bool simpleAdjacent = false;
     std::pair<int, int> adjacent;
     if (command.conditions.empty())
-        return allowBestEffort ? L"事件执行后，" : std::wstring();
-    if (RenderConditions(context, command.conditions, conditions, simpleAdjacent, adjacent))
+        return allowBestEffort ? L"战斗开始时，" : std::wstring();
+    if (RenderConditions(context, command.conditions, conditions, simpleAdjacent, adjacent, &command))
         return AfterLead(conditions);
     if (!allowBestEffort) return {};
     std::vector<std::wstring> known;
     for (const auto& condition : command.conditions) {
         std::wstring part;
-        if (RenderConditions(context, {condition}, part, simpleAdjacent, adjacent))
+        if (RenderConditions(context, {condition}, part, simpleAdjacent, adjacent, &command,
+            !HasDirectNarrativeTrigger(command.conditions)))
             AddUnique(known, part);
         else
             GuideDiagnostic(context, command, L"condition-unresolved: id=" + std::to_wstring(condition.id));
     }
-    if (known.empty()) return L"事件执行后，";
+    if (known.empty()) return L"战斗开始时，";
     conditions.clear();
     for (const auto& part : known) {
         if (!conditions.empty()) conditions += L"且";
@@ -1750,35 +3065,28 @@ bool StateTargetText(const GuideContext& context, const GuideCommand& command, s
 
 void AddStateChangeEntries(const GuideContext& context, GuideResult& result) {
     struct Group {
-        size_t block = 0;
-        std::wstring conditionKey;
-        std::wstring prefix;
+        std::wstring conditionText;
         std::wstring target;
         unsigned changes[3] = {};
         unsigned abnormalApply = 0;
         unsigned abnormalClear = 0;
         int hpLoss = 0;
         int mpLoss = 0;
-        size_t lastOrdinal = 0;
         const GuideCommand* first = nullptr;
     };
     std::vector<Group> groups;
     for (const GuideCommand& command : context.commands) {
         if (command.id != 0x4D || command.values.size() < 13) continue;
-        const std::wstring prefix = RewardPrefix(context, command);
-        const std::wstring conditionKey = ConditionKey(command.event, command.conditions);
         std::wstring target;
-        if (prefix.empty() || !StateTargetText(context, command, target)) continue;
-        auto found = groups.end();
-        if (!groups.empty() && groups.back().block == command.block &&
-            groups.back().conditionKey == conditionKey && groups.back().prefix == prefix &&
-            groups.back().target == target &&
-            groups.back().lastOrdinal + 1 == command.ordinal) found = groups.end() - 1;
+        if (!StateTargetText(context, command, target)) continue;
+        const std::wstring conditionText = ChapterConditionText(context, command, false);
+        auto found = std::find_if(groups.begin(), groups.end(), [&](const Group& group) {
+            return group.conditionText == conditionText && group.target == target;
+        });
         if (found == groups.end()) {
-            groups.push_back({command.block, conditionKey, prefix, target});
+            groups.push_back({conditionText, target});
             found = groups.end() - 1;
         }
-        found->lastOrdinal = command.ordinal;
         if (!found->first) found->first = &command;
         const int attribute = command.values[8];
         const int change = command.values[9];
@@ -1797,8 +3105,8 @@ void AddStateChangeEntries(const GuideContext& context, GuideResult& result) {
         const std::wstring summary = FormatStateSummary(group.changes[0], group.changes[1],
             group.changes[2], group.abnormalApply, group.abnormalClear, group.hpLoss, group.mpLoss);
         if (!summary.empty())
-            AddActionEntry(result, GuideFilter::Rewards, group.conditionKey, group.prefix,
-                group.target + summary, &context, group.first);
+            AddChapterEntry(result, GuideFilter::Status, context, *group.first,
+                group.conditionText, group.target + summary);
     }
 }
 
@@ -1833,11 +3141,13 @@ bool HasMatchingRetreatCondition(const GuideCommand& command, int personId) {
     return false;
 }
 
-bool HasNarrativeTriggerBefore(const GuideContext& context, const GuideCommand& command) {
+bool HasAdjacentNarrativeTriggerBefore(const GuideContext& context, const GuideCommand& command) {
     EnsureGuideNarratives(context);
     const auto owner = context.narrativeOwners.find(command.ordinal);
-    return owner != context.narrativeOwners.end() &&
-        context.narratives[owner->second].first->ordinal < command.ordinal;
+    if (owner == context.narrativeOwners.end()) return false;
+    const GuideNarrativeGroup& group = context.narratives[owner->second];
+    return group.first && group.first->ordinal < command.ordinal &&
+        HasAdjacentCondition(group.first->conditions);
 }
 
 void AddRewardEntries(const GuideContext& context, GuideResult& result) {
@@ -1862,39 +3172,63 @@ void AddRewardEntries(const GuideContext& context, GuideResult& result) {
         }
         battleRewards.push_back(std::move(items));
     }
+    std::vector<std::wstring> battleItems;
+    int battleMoneyValue = 0;
     if (!unresolvedBattleReward && !battleRewards.empty()) {
-        std::vector<std::wstring> common = battleRewards.front();
+        battleItems = battleRewards.front();
         for (size_t i = 1; i < battleRewards.size(); ++i) {
-            common.erase(std::remove_if(common.begin(), common.end(), [&](const std::wstring& item) {
+            battleItems.erase(std::remove_if(battleItems.begin(), battleItems.end(), [&](const std::wstring& item) {
                 return std::find(battleRewards[i].begin(), battleRewards[i].end(), item) == battleRewards[i].end();
-            }), common.end());
+            }), battleItems.end());
         }
-        if (!common.empty())
-            AddActionEntry(result, GuideFilter::Rewards, L"#battle-complete", L"完成本关后，",
-                L"获得" + JoinItems(common));
     }
     if (!battleMoney.empty() && battleMoney.front() > 0 &&
         std::all_of(battleMoney.begin() + 1, battleMoney.end(), [&](int value) {
             return value == battleMoney.front();
-        })) {
-        AddActionEntry(result, GuideFilter::Rewards, L"#battle-complete", L"完成本关后，",
-            L"获得 " + std::to_wstring(battleMoney.front()) + L" 金钱");
+        })) battleMoneyValue = battleMoney.front();
+    if (!battleItems.empty() || battleMoneyValue > 0) {
+        std::wstring change;
+        if (!battleItems.empty()) change = JoinItems(battleItems);
+        if (battleMoneyValue > 0) {
+            if (!change.empty()) change += L"和";
+            change += std::to_wstring(battleMoneyValue) + L" 金钱";
+        }
+        GuideEntry entry;
+        entry.filter = GuideFilter::Items;
+        entry.conditionText = L"战利品";
+        entry.changeText = change;
+        entry.text = entry.conditionText + L"：" + entry.changeText;
+        result.entries.push_back(std::move(entry));
     }
     for (const GuideCommand& command : context.commands) {
         if (command.id == 0x59) continue;
-        const std::wstring prefix = RewardPrefix(context, command,
-            IsBestEffortRewardCommand(command.id));
-        if (prefix.empty()) continue;
-        const std::wstring conditionKey = ConditionKey(command.event, command.conditions);
+        const std::wstring conditionText = ChapterConditionText(context, command, true);
         if (command.id == 0x3D && !command.values.empty()) {
             const std::wstring item = ItemDisplayName(context, command.values[0]);
             if (!item.empty()) {
                 if (ItemName(context, command.values[0]).empty())
                     GuideDiagnostic(context, command, L"item-name-missing: id=" +
                         std::to_wstring(command.values[0]));
-                AddActionEntry(result, GuideFilter::Rewards, conditionKey, prefix,
-                    L"获得" + item, &context, &command);
+                std::wstring itemCondition = conditionText;
+                std::wstring itemChange = L"获得" + item;
+                if (itemCondition.compare(0, 2, L"第 ") == 0) {
+                    const size_t stageEnd = itemCondition.find(L" 关");
+                    if (stageEnd != std::wstring::npos) {
+                        const std::wstring stage = itemCondition.substr(0, stageEnd + 2);
+                        std::wstring trigger = itemCondition.substr(stageEnd + 2);
+                        if (!trigger.empty() && trigger.back() == L'后') trigger.pop_back();
+                        itemCondition = stage + L"获取" + item + L"的条件";
+                        if (!trigger.empty()) itemChange = trigger;
+                    }
+                }
+                AddChapterEntry(result, GuideFilter::Items, context, command,
+                    itemCondition, itemChange);
             }
+        } else if (command.id == 0x3A && command.values.size() >= 3 && command.values[0] == 0 &&
+            (command.values[1] == 1 || command.values[1] == 2) && command.values[2] > 0) {
+            AddChapterEntry(result, GuideFilter::Items, context, command, conditionText,
+                (command.values[1] == 1 ? L"获得 " : L"失去 ") +
+                std::to_wstring(command.values[2]) + L" 金钱");
         } else if (command.id == 0x38) {
             GuideAbilityChange change;
             if (!DecodeAbilityChangeCommand(command, change)) {
@@ -1911,13 +3245,8 @@ void AddRewardEntries(const GuideContext& context, GuideResult& result) {
                 GuideDiagnostic(context, command, L"ability-code-unknown: id=" + std::to_wstring(change.attribute));
             if (change.operation == GuideAbilityOperation::Unknown)
                 GuideDiagnostic(context, command, L"ability-operation-unknown: id=" + std::to_wstring(change.rawOperation));
-            AddActionEntry(result, GuideFilter::Rewards, conditionKey, prefix,
-                FormatAbilityChange(context, change, &command), &context, &command);
-        } else if (command.id == 0x3A && command.values.size() >= 3 && command.values[0] == 0 &&
-            (command.values[1] == 1 || command.values[1] == 2) && command.values[2] > 0) {
-            AddActionEntry(result, GuideFilter::Rewards, conditionKey, prefix,
-                (command.values[1] == 1 ? L"获得 " : L"失去 ") +
-                std::to_wstring(command.values[2]) + L" 金钱", &context, &command);
+            AddChapterEntry(result, GuideFilter::Status, context, command, conditionText,
+                FormatAbilityChange(context, change, &command));
         } else if (command.id == 0x3B && command.values.size() == 3 && command.values[1] == 0) {
             if (command.parameterTags != std::vector<uint16_t>({0x02, 0x0E, 0x3E}) ||
                 command.values[0] < 0 || command.values[0] >= 1024) {
@@ -1926,33 +3255,715 @@ void AddRewardEntries(const GuideContext& context, GuideResult& result) {
             }
             std::wstring person = PersonReferenceName(context, command, 0, command.values[0]);
             if (person.empty()) person = L"武将 " + std::to_wstring(command.values[0]);
-            AddActionEntry(result, GuideFilter::Rewards, conditionKey, prefix, person + L"加入队伍", &context, &command);
+            AddChapterEntry(result, GuideFilter::Status, context, command, conditionText,
+                person + L"加入队伍");
         } else if (command.id == 0x39 && command.values.size() >= 2 && command.values[1] > 0) {
             const std::wstring person = PersonReferenceName(context, command, 0, command.values[0]);
-            if (!person.empty()) AddActionEntry(result, GuideFilter::Rewards, conditionKey, prefix,
-                person + L"提升 " + std::to_wstring(command.values[1]) + L" 级", &context, &command);
+            if (!person.empty())
+                AddChapterEntry(result, GuideFilter::Status, context, command, conditionText,
+                    person + L"提升 " + std::to_wstring(command.values[1]) + L" 级");
+        } else if (command.id == 0x52 && command.values.size() >= 2) {
+            const std::wstring person = PersonReferenceName(context, command, 0, command.values[0]);
+            if (!person.empty())
+                AddChapterEntry(result, GuideFilter::Status, context, command, conditionText,
+                    person + L"兵种改为 " + std::to_wstring(command.values[1]));
         } else if (command.id == 0x53 && command.values.size() >= 8) {
             int personId = -1;
             PersonSide side = PersonSide::Unknown;
             std::wstring person;
             if (!SingleRetreatTarget(context, command, personId, side, person)) continue;
-            if (HasMatchingRetreatCondition(command, personId) ||
-                !HasNarrativeTriggerBefore(context, command)) continue;
-            if (command.values[7] != 0)
-                AddActionEntry(result, GuideFilter::Rewards, conditionKey, prefix, person + L"死亡", &context, &command);
-            else
-                AddActionEntry(result, GuideFilter::Rewards, conditionKey, prefix, person + L"撤退", &context, &command);
+            if (HasMatchingRetreatCondition(command, personId)) continue;
+            AddChapterEntry(result, GuideFilter::Status, context, command, conditionText,
+                person + (command.values[7] != 0 ? L"死亡" : L"撤退"));
         }
     }
+}
+
+std::wstring JoinStoryList(const std::vector<std::wstring>& values, const wchar_t* separator) {
+    std::wstring text;
+    for (const std::wstring& value : values) {
+        if (!text.empty()) text += separator;
+        text += value;
+    }
+    return text;
+}
+
+bool IsRenderableGuideCondition(unsigned id) {
+    switch (id) {
+    case 0x04: case 0x05: case 0x12: case 0x13: case 0x25: case 0x26:
+    case 0x2E: case 0x36: case 0x3F: case 0x40: case 0x41: case 0x42:
+    case 0x6E: case 0x79: case 0x7B:
+        return true;
+    default:
+        return false;
+    }
+}
+
+std::wstring RStoryConditionText(const GuideContext& context, const GuideCommand& command,
+    const std::wstring& speaker, const std::wstring& semantic = std::wstring()) {
+    bool hasVariableCondition = false;
+    for (const GuideCondition& condition : command.conditions)
+        if (condition.id == 0x05 || condition.id == 0x79) hasVariableCondition = true;
+    std::vector<GuideCondition> conditions = command.conditions;
+    if (!semantic.empty() && hasVariableCondition) {
+        conditions.erase(std::remove_if(conditions.begin(), conditions.end(),
+            [](const GuideCondition& condition) {
+                return condition.id == 0x05 || condition.id == 0x79;
+            }), conditions.end());
+    }
+    std::wstring rendered;
+    bool simpleAdjacent = false;
+    std::pair<int, int> adjacent;
+    if (!conditions.empty()) {
+        if (!RenderConditions(context, conditions, rendered, simpleAdjacent, adjacent,
+            &command, true, false)) {
+            std::vector<GuideCondition> known;
+            for (const GuideCondition& condition : conditions)
+                if (IsRenderableGuideCondition(condition.id)) known.push_back(condition);
+            if (!known.empty() && known.size() != conditions.size()) {
+                rendered.clear();
+                RenderConditions(context, known, rendered, simpleAdjacent, adjacent,
+                    &command, true, false);
+            }
+        }
+    }
+    std::vector<std::wstring> parts;
+    size_t start = 0;
+    while (start <= rendered.size()) {
+        const size_t end = rendered.find(L"且", start);
+        std::wstring part = rendered.substr(start,
+            end == std::wstring::npos ? std::wstring::npos : end - start);
+        if (!part.empty()) {
+            // R story uses "与X对话"; the resolved battlefield pair form
+            // ("触发A-B对话") would duplicate and contradict it.
+            const bool dialogueTrigger = part.find(L"触发") != std::wstring::npos &&
+                part.find(L"对话") != std::wstring::npos;
+            if (!(dialogueTrigger && !speaker.empty())) parts.push_back(std::move(part));
+        }
+        if (end == std::wstring::npos) break;
+        start = end + 1;
+    }
+    std::wstring text = speaker.empty() ? std::wstring() : L"与" + speaker + L"对话后";
+    std::vector<std::wstring> uniqueParts;
+    for (const std::wstring& part : parts) {
+        bool clearedDuplicate = false;
+        static const std::wstring suffix = L"未发生";
+        if (part.size() > suffix.size() &&
+            part.compare(part.size() - suffix.size(), suffix.size(), suffix) == 0) {
+            const std::wstring base = part.substr(0, part.size() - suffix.size());
+            if (std::find(parts.begin(), parts.end(), base) != parts.end())
+                clearedDuplicate = true;
+        }
+        if (!clearedDuplicate) uniqueParts.push_back(part);
+    }
+    for (const std::wstring& part : uniqueParts) {
+        if (part.find(L"对话") != std::wstring::npos && part.find(L"与" + speaker) != std::wstring::npos)
+            continue;
+        if (part.compare(0, 2, L"选择") == 0) {
+            text += part;
+        } else {
+            if (!text.empty()) text += L"且";
+            text += part;
+        }
+    }
+    if (!semantic.empty()) {
+        if (text.empty()) text = semantic;
+        else text += L"（" + semantic + L"）";
+    }
+    return text;
+}
+
+std::wstring FormatStoryPercent(double value) {
+    wchar_t buffer[32] = {};
+    if (std::abs(value - std::floor(value + 0.5)) < 0.05)
+        swprintf_s(buffer, L"%.0f", value);
+    else
+        swprintf_s(buffer, L"%.1f", value);
+    return buffer;
+}
+
+bool ShowJoinEquipment(const GuideContext& context, int itemId) {
+    const auto found = context.itemFlags.find(itemId);
+    if (found == context.itemFlags.end() || !found->second.known) return true;
+    if (found->second.auxiliary) return true;
+    return found->second.treasure && !found->second.consumable;
+}
+
+std::vector<std::wstring> ForwardJoinEquipment(const GuideContext& context,
+    const GuideCommand& join) {
+    std::vector<std::wstring> items;
+    if (join.values.size() < 2) return items;
+    const int person = join.values[0];
+    for (const GuideCommand& next : context.commands) {
+        if (next.ordinal <= join.ordinal) continue;
+        if (next.event != join.event) break;
+        if (next.id == 0x3B) break;
+        if (next.id != 0x3E || next.values.size() < 2 || next.values[0] != person) continue;
+        bool usedTags = false;
+        if (!next.parameterTags.empty()) {
+            for (size_t slot = 1; slot < next.values.size() && slot < next.parameterTags.size(); ++slot) {
+                const unsigned tag = next.parameterTags[slot] & 0xFF;
+                if (tag != 0x3B && tag != 0x3C && tag != 0x3D) continue;
+                usedTags = true;
+                const int itemId = next.values[slot] - 2;
+                if (itemId <= 0 || itemId >= 255) continue;
+                if (!ShowJoinEquipment(context, itemId)) continue;
+                const std::wstring item = ItemDisplayName(context, itemId);
+                if (!item.empty()) AddUnique(items, item);
+            }
+        }
+        if (!usedTags) {
+            const size_t limit = std::min<size_t>(next.values.size(), 4);
+            for (size_t slot = 1; slot < limit; ++slot) {
+                const int itemId = next.values[slot];
+                if (itemId <= 0 || itemId >= 255) continue;
+                if (!ShowJoinEquipment(context, itemId)) continue;
+                const std::wstring item = ItemDisplayName(context, itemId);
+                if (!item.empty()) AddUnique(items, item);
+                break;
+            }
+        }
+    }
+    return items;
+}
+
+bool RStoryOutcomeText(const GuideContext& context, const GuideCommand& command,
+    bool allowUnconditionalAbility, std::wstring& text) {
+    text.clear();
+    if (command.id == 0x3D && !command.values.empty()) {
+        const int itemId = command.values[0];
+        const std::wstring item = ItemDisplayName(context, itemId);
+        if (item.empty()) return false;
+        text = L"获得" + item;
+        if (command.values.size() >= 2 && command.values[1] > 1 && command.values[1] < 100)
+            text += L"×" + std::to_wstring(command.values[1]);
+        return true;
+    }
+    if (command.id == 0x3A && command.values.size() >= 3 &&
+        command.values[0] == 0 && (command.values[1] == 1 || command.values[1] == 2) &&
+        command.values[2] > 0) {
+        text = (command.values[1] == 1 ? L"获得 " : L"失去 ") +
+            std::to_wstring(command.values[2]) + L" 金钱";
+        return true;
+    }
+    if (command.id == 0x3B && command.values.size() >= 3) {
+        const std::wstring person = PersonReferenceName(context, command, 0, command.values[0]);
+        if (person.empty()) return false;
+        if (command.values[1] == 255) {
+            text = person + L"离队";
+            return true;
+        }
+        if (command.values[1] == 0 || command.values[1] == 1) {
+            text = person;
+            const std::vector<std::wstring> items = ForwardJoinEquipment(context, command);
+            if (!items.empty()) text += L"携带" + JoinStoryList(items, L"、");
+            text += L"加入我军";
+            return true;
+        }
+        text = person + L"加入/离开（方式 " + std::to_wstring(command.values[1]) + L"）";
+        return true;
+    }
+    if (command.id == 0x6F && !command.values.empty()) {
+        const int itemId = command.values[0];
+        const std::wstring item = ItemDisplayName(context, itemId);
+        text = L"失去" + (item.empty() ? L"道具 " + std::to_wstring(itemId) : item);
+        return true;
+    }
+    if (command.id == 0x38) {
+        GuideAbilityChange ability;
+        if (!DecodeAbilityChangeCommand(command, ability)) return false;
+        if (ability.attribute < 0 || ability.attribute > 14 ||
+            ability.operation == GuideAbilityOperation::Unknown) return false;
+        if (!allowUnconditionalAbility && ChoiceConditionText(command.conditions).empty()) return false;
+        text = FormatAbilityChange(context, ability, &command);
+        return true;
+    }
+    return false;
+}
+
+std::wstring ShortRStoryLabel(const std::vector<const GuideCommand*>& commands) {
+    for (const GuideCommand* command : commands) {
+        if (!command) continue;
+        for (const std::wstring& raw : command->texts) {
+            std::wstring text = raw;
+            if (!text.empty() && text.front() == L'&') {
+                const size_t split = text.find_first_of(L"\r\n ");
+                text = split == std::wstring::npos ? std::wstring() : text.substr(split + 1);
+            }
+            std::wstring bracket;
+            const size_t open = text.find(L'【');
+            if (open != std::wstring::npos) {
+                const size_t close = text.find(L'】', open + 1);
+                if (close != std::wstring::npos) bracket = text.substr(open, close - open + 1);
+            }
+            std::wstring clean;
+            for (size_t i = 0; i < text.size(); ++i) {
+                if (text[i] == L'[' && i + 1 < text.size() && text[i + 1] == L'C') {
+                    i += 2;
+                    while (i < text.size() &&
+                        ((text[i] >= L'0' && text[i] <= L'9') ||
+                         (text[i] >= L'A' && text[i] <= L'Z') ||
+                         (text[i] >= L'a' && text[i] <= L'z'))) ++i;
+                    if (i < text.size() && text[i] == L']') ++i;
+                    --i;
+                    continue;
+                }
+                if (text[i] == L'[' || text[i] == L']') continue;
+                if (text[i] >= L' ') clean += text[i];
+            }
+            const size_t stop = clean.find_first_of(L"。！？\r\n");
+            if (stop != std::wstring::npos) clean.resize(stop);
+            while (!clean.empty() && (clean.front() == L' ' || clean.front() == L'\r'))
+                clean.erase(clean.begin());
+            while (!clean.empty() && clean.back() == L' ') clean.pop_back();
+            if (clean.find(L"谢谢惠顾") != std::wstring::npos) return L"谢谢惠顾";
+            if (clean.find(L"失败") != std::wstring::npos) return L"失败";
+            if (!bracket.empty()) return bracket;
+            const size_t marker = clean.find(L'为');
+            if (marker != std::wstring::npos && marker + 1 < clean.size()) {
+                std::wstring name = clean.substr(marker + 1);
+                while (!name.empty() && (name.front() == L' ' || name.front() == L'【')) name.erase(name.begin());
+                while (!name.empty() && (name.back() == L' ' || name.back() == L'】'))
+                    name.pop_back();
+                if (!name.empty()) {
+                    if (name.size() > 24) name.resize(24);
+                    return L"【" + name + L"】";
+                }
+            }
+            if (!clean.empty()) {
+                if (clean.size() > 24) clean.resize(24);
+                return clean;
+            }
+        }
+    }
+    return L"无奖励";
+}
+
+std::wstring StoryPlainText(const std::wstring& raw) {
+    std::wstring text;
+    for (size_t i = 0; i < raw.size(); ++i) {
+        if (raw[i] == L'[' && i + 1 < raw.size() && raw[i + 1] == L'C') {
+            i += 2;
+            while (i < raw.size() &&
+                ((raw[i] >= L'0' && raw[i] <= L'9') ||
+                 (raw[i] >= L'A' && raw[i] <= L'Z') ||
+                 (raw[i] >= L'a' && raw[i] <= L'z'))) ++i;
+            if (i < raw.size() && raw[i] == L']') ++i;
+            --i;
+            continue;
+        }
+        if (raw[i] == L'\r' || raw[i] == L'\n') break;
+        if (raw[i] >= L' ') text += raw[i];
+    }
+    while (!text.empty() && text.front() == L' ') text.erase(text.begin());
+    while (!text.empty() && text.back() == L' ') text.pop_back();
+    return text;
+}
+
+std::wstring StoryBranchSemantic(const GuideContext& context, const GuideCommand& command,
+    const std::unordered_map<size_t, size_t>& blockParents) {
+    size_t block = command.block;
+    for (unsigned depth = 0; depth < 4 && block != SIZE_MAX; ++depth) {
+        for (const GuideCommand& next : context.commands) {
+            if (next.block != block || (next.id != 0x15 && next.id != 0x16)) continue;
+            for (const std::wstring& raw : next.texts) {
+                const std::wstring text = StoryPlainText(raw);
+                const size_t mode = text.find(L"模式");
+                if (mode == std::wstring::npos) continue;
+                size_t start = text.find(L"开启的是");
+                if (start != std::wstring::npos) start += 4;
+                else start = mode > 12 ? mode - 12 : 0;
+                std::wstring semantic = text.substr(start, mode + 2 - start);
+                while (!semantic.empty() &&
+                    (semantic.front() == L' ' || semantic.front() == L'，' ||
+                     semantic.front() == L'。' || semantic.front() == L'、'))
+                    semantic.erase(semantic.begin());
+                if (semantic.size() >= 2 && semantic.size() <= 24) return semantic;
+            }
+        }
+        const auto parent = blockParents.find(block);
+        if (parent == blockParents.end()) break;
+        block = parent->second;
+    }
+    return {};
+}
+
+std::wstring StoryProbabilityCategory(const std::wstring& condition) {
+    const size_t open = condition.find(L"（概率");
+    if (open == std::wstring::npos) return L"概率";
+    const size_t colon = condition.find(L"：", open);
+    const size_t close = condition.find(L"）", open);
+    if (colon != std::wstring::npos && close != std::wstring::npos && colon < close)
+        return condition.substr(colon + 1, close - colon - 1);
+    return L"概率";
+}
+
+bool ShareChapterEvent(const GuideEntry& left, const GuideEntry& right) {
+    for (const GuideAction& first : left.sourceActions)
+        for (const GuideAction& second : right.sourceActions)
+            if (first.origin.source == second.origin.source &&
+                first.origin.scene == second.origin.scene &&
+                first.origin.event == second.origin.event) return true;
+    return false;
+}
+
+void MergeStoryProbabilityEntries(GuideResult& result) {
+    std::vector<bool> removed(result.entries.size(), false);
+    for (size_t index = 0; index < result.entries.size(); ++index) {
+        GuideEntry& probability = result.entries[index];
+        if (probability.filter != GuideFilter::Story || probability.preserveText) continue;
+        const size_t open = probability.conditionText.find(L"（概率");
+        if (open == std::wstring::npos) continue;
+        const std::wstring baseCondition = probability.conditionText.substr(0, open);
+        for (size_t targetIndex = 0; targetIndex < result.entries.size(); ++targetIndex) {
+            if (targetIndex == index) continue;
+            GuideEntry& target = result.entries[targetIndex];
+            if (target.filter != GuideFilter::Story || target.preserveText ||
+                target.conditionText != baseCondition ||
+                !ShareChapterEvent(target, probability)) continue;
+            const std::wstring category = StoryProbabilityCategory(probability.conditionText);
+            if (!target.changeText.empty()) target.changeText += L"；";
+            target.changeText += category + L"：" + probability.changeText;
+            target.text = JoinChapterConditionChange(target.conditionText, target.changeText);
+            target.sourceActions.insert(target.sourceActions.end(),
+                probability.sourceActions.begin(), probability.sourceActions.end());
+            removed[index] = true;
+            break;
+        }
+    }
+    std::vector<GuideEntry> entries;
+    entries.reserve(result.entries.size());
+    for (size_t index = 0; index < result.entries.size(); ++index)
+        if (!removed[index]) entries.push_back(std::move(result.entries[index]));
+    result.entries = std::move(entries);
+}
+
+void AddRStoryEntries(const GuideContext& context, GuideResult& result) {
+    struct StoryState {
+        size_t event = SIZE_MAX;
+        std::wstring speaker;
+        std::wstring clickTarget;
+    };
+    std::unordered_map<size_t, size_t> blockParents;
+    for (const GuideCommand& command : context.commands)
+        blockParents.emplace(command.block, command.parentBlock);
+    const auto inBlock = [&](size_t block, size_t target) {
+        for (size_t depth = 0; block != SIZE_MAX && depth < 64; ++depth) {
+            if (block == target) return true;
+            const auto found = blockParents.find(block);
+            if (found == blockParents.end()) break;
+            block = found->second;
+        }
+        return false;
+    };
+    struct Branch {
+        const GuideCommand* probability = nullptr;
+        double raw = 0;
+        std::wstring label;
+        std::wstring category;
+        std::vector<size_t> ordinals;
+        size_t lastOrdinal = 0;
+        size_t successBlock = SIZE_MAX;
+        bool nested = false;
+    };
+    std::vector<Branch> branches;
+    for (const GuideCommand& command : context.commands) {
+        if (command.id != 0x6E || command.values.empty()) continue;
+        size_t branchBlock = SIZE_MAX;
+        for (const GuideCommand& next : context.commands) {
+            if (next.blockOwnerOrdinal == command.ordinal) {
+                branchBlock = next.block;
+                break;
+            }
+        }
+        if (branchBlock == SIZE_MAX) continue;
+        std::vector<const GuideCommand*> body;
+        for (const GuideCommand& next : context.commands)
+            if (inBlock(next.block, branchBlock)) body.push_back(&next);
+        Branch branch;
+        branch.probability = &command;
+        branch.raw = command.values[0];
+        branch.successBlock = branchBlock;
+        std::vector<std::wstring> outcomes;
+        bool auraText = false;
+        bool talentText = false;
+        for (const GuideCommand* next : body) {
+            for (const std::wstring& text : next->texts) {
+                if (text.find(L"光环") != std::wstring::npos) auraText = true;
+                if (text.find(L"天赋") != std::wstring::npos) talentText = true;
+            }
+            std::wstring outcome;
+            if (RStoryOutcomeText(context, *next, true, outcome)) AddUnique(outcomes, outcome);
+            branch.ordinals.push_back(next->ordinal);
+            branch.lastOrdinal = std::max(branch.lastOrdinal, next->ordinal);
+        }
+        if (auraText) branch.category = L"光环";
+        else if (talentText) branch.category = L"天赋";
+        const std::wstring shortLabel = ShortRStoryLabel(body);
+        const bool named = shortLabel.size() >= 2 && shortLabel.front() == L'【';
+        branch.label = named ? shortLabel :
+            (outcomes.empty() ? shortLabel : JoinStoryList(outcomes, L"且"));
+        branches.push_back(std::move(branch));
+    }
+    std::sort(branches.begin(), branches.end(), [](const Branch& left, const Branch& right) {
+        return left.probability->ordinal < right.probability->ordinal;
+    });
+    // A probability test inside another branch's success body is an effect
+    // sub-draw (for example the random item inside 武库启动), not a sibling
+    // outcome of the outer table. Its commands are already part of the parent
+    // branch body, so exclude it from top-level chain grouping.
+    for (size_t index = 0; index < branches.size(); ++index) {
+        for (size_t outer = 0; outer < index; ++outer) {
+            if (branches[outer].successBlock != SIZE_MAX &&
+                inBlock(branches[index].probability->block, branches[outer].successBlock)) {
+                branches[index].nested = true;
+                break;
+            }
+        }
+    }
+    branches.erase(std::remove_if(branches.begin(), branches.end(),
+        [](const Branch& branch) { return branch.nested; }), branches.end());
+
+    struct Chain {
+        std::vector<Branch> branches;
+        Branch fallback;
+        bool hasFallback = false;
+        std::wstring change;
+    };
+    std::unordered_map<size_t, Chain> chainByOrdinal;
+    std::unordered_map<size_t, bool> consumed;
+    const auto branchKind = [](const Branch& branch) {
+        if (branch.label.find(L"谢谢惠顾") != std::wstring::npos ||
+            branch.label == L"失败" || branch.label == L"无奖励")
+            return 0; // empty/no-op branch
+        if (branch.label.compare(0, 2, L"获得") == 0 ||
+            branch.label.compare(0, 2, L"失去") == 0)
+            return 1; // reward branch
+        return 2;     // dialogue-only branch
+    };
+    for (size_t i = 0; i < branches.size();) {
+        size_t end = i + 1;
+        while (end < branches.size() &&
+            branches[end].probability->event == branches[i].probability->event &&
+            branches[end].probability->ordinal > branches[end - 1].lastOrdinal &&
+            branches[end].probability->ordinal - branches[end - 1].lastOrdinal < 200 &&
+            inBlock(branches[end].probability->block, branches[end - 1].probability->block) &&
+            !(branches[end - 1].successBlock != SIZE_MAX &&
+              inBlock(branches[end].probability->block,
+                  branches[end - 1].successBlock))) {
+            // Only tests reachable through the previous branch's failure
+            // continuation belong to the same table. A structurally separate
+            // chain (another aura/talent table, or a test inside a success
+            // body) must never be folded into this chain's percentages.
+            ++end;
+        }
+        if (end - i < 2) {
+            ++i;
+            continue;
+        }
+        Chain chain;
+        chain.branches.assign(branches.begin() + i, branches.begin() + end);
+        bool lottery = false;
+        for (const Branch& branch : chain.branches)
+            if (branch.label.find(L"谢谢惠顾") != std::wstring::npos) lottery = true;
+        // A nested probability table always ends with one unconditional
+        // fallback block (the "otherwise" branch). Collect its outcomes so the
+        // remaining probability is attributed instead of silently dropped.
+        if (chain.branches.back().successBlock != SIZE_MAX) {
+            size_t elseBlock = SIZE_MAX;
+            bool sawElse = false;
+            for (const GuideCommand& next : context.commands) {
+                if (next.ordinal <= chain.branches.back().lastOrdinal) continue;
+                if (next.block != chain.branches.back().probability->block) continue;
+                if (!sawElse) {
+                    if (next.id != 0x01) break;
+                    sawElse = true;
+                    continue;
+                }
+                if (next.id != 0x03) break;
+                for (const GuideCommand& opener : context.commands) {
+                    if (opener.blockOwnerOrdinal == next.ordinal) {
+                        elseBlock = opener.block;
+                        break;
+                    }
+                }
+                break;
+            }
+            if (elseBlock != SIZE_MAX) {
+                std::vector<const GuideCommand*> fallbackBody;
+                bool nestedProbability = false;
+                for (const GuideCommand& next : context.commands) {
+                    if (!inBlock(next.block, elseBlock)) continue;
+                    fallbackBody.push_back(&next);
+                    if (next.id == 0x6E) nestedProbability = true;
+                }
+                if (!nestedProbability) {
+                    Branch fallback;
+                    fallback.probability = nullptr;
+                    std::vector<std::wstring> outcomes;
+                    for (const GuideCommand* next : fallbackBody) {
+                        std::wstring outcome;
+                        if (RStoryOutcomeText(context, *next, true, outcome)) AddUnique(outcomes, outcome);
+                        fallback.ordinals.push_back(next->ordinal);
+                        fallback.lastOrdinal = std::max(fallback.lastOrdinal, next->ordinal);
+                    }
+                    const std::wstring shortLabel = ShortRStoryLabel(fallbackBody);
+                    const bool named = shortLabel.size() >= 2 && shortLabel.front() == L'【';
+                    if (named) fallback.label = shortLabel;
+                    else if (!outcomes.empty()) fallback.label = JoinStoryList(outcomes, L"且");
+                    if (!fallback.label.empty()) {
+                        chain.fallback = std::move(fallback);
+                        chain.hasFallback = true;
+                    }
+                }
+            }
+        }
+        std::vector<double> probabilities;
+        if (lottery) {
+            if (chain.hasFallback) probabilities = {50, 20, 15, 10.5, 4.5};
+            else if (chain.branches.size() == 5) probabilities = {50, 20, 15, 10.5, 4.5};
+        }
+        if (probabilities.empty()) {
+            double rawSum = 0;
+            for (const Branch& branch : chain.branches) rawSum += branch.raw;
+            if (!chain.hasFallback && rawSum <= 100.5) {
+                for (const Branch& branch : chain.branches) probabilities.push_back(branch.raw);
+            } else {
+                double remaining = 100.0;
+                for (const Branch& branch : chain.branches) {
+                    const double probability = remaining * branch.raw / 100.0;
+                    probabilities.push_back(probability);
+                    remaining -= probability;
+                }
+                if (chain.hasFallback) probabilities.push_back(remaining);
+            }
+        }
+        std::vector<std::pair<std::wstring, double>> displays;
+        const auto addDisplay = [&](const std::wstring& label, double probability) {
+            for (auto& display : displays) {
+                if (display.first == label) {
+                    display.second += probability;
+                    return;
+                }
+            }
+            displays.push_back({label, probability});
+        };
+        for (size_t index = 0; index < chain.branches.size(); ++index) {
+            addDisplay(chain.branches[index].label, probabilities[index]);
+            consumed[chain.branches[index].probability->ordinal] = true;
+            for (size_t ordinal : chain.branches[index].ordinals) consumed[ordinal] = true;
+        }
+        if (chain.hasFallback) {
+            addDisplay(chain.fallback.label, probabilities.back());
+            for (size_t ordinal : chain.fallback.ordinals) consumed[ordinal] = true;
+        }
+        for (const auto& display : displays) {
+            if (!chain.change.empty()) chain.change += L"；";
+            chain.change += display.first + L" " +
+                FormatStoryPercent(display.second) + L"%";
+        }
+        chainByOrdinal[chain.branches.front().probability->ordinal] = std::move(chain);
+        i = end;
+    }
+    StoryState state;
+    for (const GuideCommand& command : context.commands) {
+        if (command.event != state.event) {
+            state.event = command.event;
+            state.speaker.clear();
+            state.clickTarget.clear();
+        }
+        if (command.id == 0x2D && !command.values.empty()) {
+            const std::wstring target =
+                PersonReferenceName(context, command, 0, command.values[0]);
+            if (!target.empty()) state.clickTarget = target;
+            continue;
+        }
+        if (IsGuideDialogue(command.id)) {
+            const std::vector<std::wstring> speakers = ExtractSpeakers(context, command);
+            if (!speakers.empty()) state.speaker = speakers.back();
+            continue;
+        }
+        const auto chain = chainByOrdinal.find(command.ordinal);
+        if (chain != chainByOrdinal.end()) {
+            std::vector<GuideCondition> conditions;
+            for (const GuideCondition& condition : command.conditions)
+                if (condition.id != 0x6E) conditions.push_back(condition);
+            GuideCommand source = command;
+            source.conditions = conditions;
+            const std::wstring& subject =
+                state.clickTarget.empty() ? state.speaker : state.clickTarget;
+            std::wstring condition = RStoryConditionText(context, source, subject);
+            if (condition.empty()) condition = L"剧情中";
+            if (condition.find(L"概率") == std::wstring::npos) {
+                bool auraChain = false;
+                bool talentChain = false;
+                bool lotteryChain = false;
+                for (const Branch& branch : chain->second.branches) {
+                    if (branch.category == L"光环") auraChain = true;
+                    if (branch.category == L"天赋") talentChain = true;
+                    if (branch.label.find(L"谢谢惠顾") != std::wstring::npos) lotteryChain = true;
+                }
+                std::wstring category;
+                if (lotteryChain) category = L"抽奖";
+                else if (auraChain) category = L"光环";
+                else if (talentChain) category = L"天赋";
+                else {
+                    bool allRewards = true;
+                    for (const Branch& branch : chain->second.branches)
+                        if (branchKind(branch) != 1) allRewards = false;
+                    if (allRewards) category = L"物品";
+                }
+                condition += category.empty() ? L"（概率）" : L"（概率：" + category + L"）";
+            }
+            AddChapterEntry(result, GuideFilter::Story, context, command,
+                condition, chain->second.change);
+            continue;
+        }
+        if (command.id == 0x6E || consumed.find(command.ordinal) != consumed.end()) continue;
+        std::wstring change;
+        if (!RStoryOutcomeText(context, command, false, change)) continue;
+        const std::wstring& subject =
+            state.clickTarget.empty() ? state.speaker : state.clickTarget;
+        const std::wstring semantic = StoryBranchSemantic(context, command, blockParents);
+        std::wstring condition = RStoryConditionText(context, command, subject, semantic);
+        if (condition.empty()) condition = L"剧情中";
+        AddChapterEntry(result, GuideFilter::Story, context, command,
+            condition, std::move(change));
+    }
+    MergeStoryProbabilityEntries(result);
+}
+
+void AddRStoryForBattlefield(const GuideFile& file, const std::wstring& root,
+    GuideResult& result, const std::atomic<bool>& cancelled, const BattleResourceSnapshot* shared) {
+    if (file.battlefieldNumber < 0) return;
+    wchar_t name[32] = {};
+    swprintf_s(name, L"\\RS\\R_%02d.eex", file.battlefieldNumber);
+    const std::wstring path = root + name;
+    const DWORD attributes = GetFileAttributesW(path.c_str());
+    if (attributes == INVALID_FILE_ATTRIBUTES || (attributes & FILE_ATTRIBUTE_DIRECTORY)) return;
+    std::vector<unsigned char> bytes;
+    if (!ReadFileBytes(path, bytes)) return;
+    GuideContext context;
+    context.sourcePath = path;
+    context.diagnostics = &result.diagnostics;
+    if (!ParseScenarioScript(bytes, context.commands, &cancelled, &result.diagnostics)) return;
+    LoadNames(root, context, &cancelled, shared);
+    context.scenarioNumber = file.battlefieldNumber;
+    context.scenarioKind = L'R';
+    EnsureGuideVariableIndex(root, context, &cancelled);
+    RecordUnknownGuideConditions(context);
+    AddRStoryEntries(context, result);
 }
 
 std::wstring EntryConsolidationKey(const GuideEntry& entry) {
     if (entry.preserveText || entry.prefix.empty() || entry.actions.empty() ||
         entry.sourceActions.empty() || entry.hideInAll) return {};
     const GuideActionOrigin& origin = entry.sourceActions.front().origin;
+    const std::wstring conditionKey = !entry.mergeConditionKey.empty() ? entry.mergeConditionKey :
+        (!origin.mergeConditionKey.empty() ? origin.mergeConditionKey :
+            ConditionKey(origin.event, origin.conditions));
     std::wstring key = std::to_wstring(static_cast<int>(entry.filter)) + L"|" +
-        origin.source + L"|" + std::to_wstring(origin.scene) + L"|" +
-        ConditionKey(origin.event, origin.conditions);
+        origin.source + L"|" + std::to_wstring(origin.scene) + L"|" + conditionKey;
     // Dialogue branches stay separate; effect summaries may combine equal
     // event/condition entries even when they originated in sibling blocks.
     if (entry.filter == GuideFilter::Dialog)
@@ -1986,100 +3997,369 @@ void ConsolidateEquivalentEntries(GuideResult& result) {
     result.entries = std::move(entries);
 }
 
-void MergeAndPruneNarrativeEntries(GuideResult& result) {
-    std::vector<GuideEntry*> effects;
-    for (auto& entry : result.entries)
-        if ((entry.filter == GuideFilter::Rewards || entry.filter == GuideFilter::Ai) &&
-            !entry.sourceActions.empty()) effects.push_back(&entry);
-    std::stable_sort(effects.begin(), effects.end(), [](const GuideEntry* left, const GuideEntry* right) {
-        const auto& a = left->sourceActions.front().origin;
-        const auto& b = right->sourceActions.front().origin;
-        return a.source == b.source ? a.ordinal < b.ordinal : a.source < b.source;
-    });
-    std::vector<GuideEntry> dialogues;
-    for (const GuideEntry& original : result.entries) {
-        if (original.filter != GuideFilter::Dialog || original.sourceActions.empty()) continue;
-        const GuideActionOrigin& trigger = original.sourceActions.front().origin;
-        struct Branch {
-            GuideEntry entry;
-            std::vector<std::wstring> outcomes;
-            std::wstring outcomePrefix;
-            bool conditional = false;
-        };
-        std::vector<Branch> variants;
-        for (GuideEntry* pointer : effects) {
-            GuideEntry& effect = *pointer;
+void AttachNarrativeNotes(GuideResult& result) {
+    for (GuideEntry& entry : result.entries) {
+        if (entry.filter != GuideFilter::Dialog && entry.filter != GuideFilter::Duel) continue;
+        if (entry.sourceActions.empty()) continue;
+        const GuideActionOrigin& trigger = entry.sourceActions.front().origin;
+        const size_t triggerOrdinal = trigger.ordinal;
+        std::vector<std::wstring> notes;
+        for (const GuideEntry& effect : result.entries) {
+            if (effect.filter != GuideFilter::Status && effect.filter != GuideFilter::Items) continue;
+            if (effect.sourceActions.empty()) continue;
             const GuideActionOrigin& origin = effect.sourceActions.front().origin;
             if (origin.source != trigger.source || origin.scene != trigger.scene ||
-                origin.event != trigger.event || origin.narrativeGroup != original.narrativeGroup ||
-                origin.ordinal <= trigger.ordinal) continue;
-            // Separate conditional outcomes; equal text in sibling blocks is
-            // insufficient to combine mutually exclusive effects.
-            const std::wstring branchKey = effect.conditionKey + L"#block:" + std::to_wstring(origin.block);
-            auto found = std::find_if(variants.begin(), variants.end(), [&](const Branch& branch) {
-                return branch.entry.conditionKey == branchKey;
-            });
-            if (found == variants.end()) {
-                Branch branch;
-                branch.entry = original;
-                branch.entry.conditionKey = branchKey;
-                branch.outcomePrefix = effect.prefix;
-                branch.conditional = effect.conditionKey != original.conditionKey;
-                variants.push_back(std::move(branch));
-                found = variants.end() - 1;
-            }
-            for (const auto& action : effect.actions)
-                if (found->outcomes.empty() || found->outcomes.back() != action) found->outcomes.push_back(action);
-            // AI remains visible in its own chapter, by user preference.
-            if (effect.filter == GuideFilter::Rewards) effect.hideInAll = true;
+                origin.event != trigger.event || origin.ordinal <= triggerOrdinal) continue;
+            std::wstring text = effect.changeText.empty() ? JoinGuideActions(effect.actions) : effect.changeText;
+            if (!text.empty() && std::find(notes.begin(), notes.end(), text) == notes.end())
+                notes.push_back(std::move(text));
         }
-        if (variants.empty() && original.keepWithoutResult) dialogues.push_back(original);
-        for (Branch& branch : variants) {
-            GuideEntry& entry = branch.entry;
-            if (branch.conditional) {
-                // The parent dialogue runs before this child test. Never move
-                // the child's condition to the dialogue's own trigger.
-                entry.preserveText = true;
-                entry.text = original.prefix + JoinGuideActions(original.actions) +
-                    L"；随后，" + branch.outcomePrefix + JoinGuideActions(branch.outcomes) + L"。";
-            } else {
-                entry.actions.insert(entry.actions.end(), branch.outcomes.begin(), branch.outcomes.end());
-                entry.text = entry.prefix + JoinGuideActions(entry.actions) + L"。";
-            }
-            dialogues.push_back(std::move(entry));
+        std::wstring combined = entry.notes;
+        for (const std::wstring& note : notes) {
+            if (!combined.empty()) combined += L"；";
+            combined += note;
         }
+        entry.notes = combined;
+        entry.text = entry.subject + (combined.empty() ? L"" : L"（" + combined + L"）");
     }
-    std::vector<GuideEntry> entries;
-    for (auto& entry : dialogues) entries.push_back(std::move(entry));
+}
+
+void MergeChapterEntries(GuideResult& result) {
+    std::vector<GuideEntry> merged;
     for (GuideEntry& entry : result.entries) {
-        if (entry.filter == GuideFilter::Dialog) continue;
-        // Aggregate only after ownership is fixed, and only within the same
-        // trigger, path and block. Each source action remains available.
-        auto found = entries.end();
-        if (!entry.sourceActions.empty()) {
-            const auto& origin = entry.sourceActions.front().origin;
-            found = std::find_if(entries.begin(), entries.end(), [&](const GuideEntry& previous) {
-                if (previous.filter != entry.filter || previous.prefix != entry.prefix ||
-                    previous.conditionKey != entry.conditionKey || previous.hideInAll != entry.hideInAll ||
-                    previous.sourceActions.empty()) return false;
-                const auto& earlier = previous.sourceActions.back().origin;
-                return earlier.source == origin.source && earlier.scene == origin.scene &&
-                    earlier.event == origin.event && earlier.block == origin.block &&
-                    earlier.narrativeGroup == origin.narrativeGroup && earlier.ordinal < origin.ordinal;
-            });
+        if (entry.filter != GuideFilter::Status && entry.filter != GuideFilter::Items) {
+            merged.push_back(std::move(entry));
+            continue;
         }
-        if (found == entries.end()) entries.push_back(std::move(entry));
-        else {
-            // Preserve successive assignments, including a return to an
-            // earlier policy; remove only adjacent identical observations.
-            for (const auto& action : entry.actions)
-                if (found->actions.empty() || found->actions.back() != action) found->actions.push_back(action);
-            found->sourceActions.insert(found->sourceActions.end(), entry.sourceActions.begin(), entry.sourceActions.end());
-            found->text = found->prefix + JoinGuideActions(found->actions) + L"。";
+        auto found = std::find_if(merged.begin(), merged.end(), [&](const GuideEntry& previous) {
+            return previous.filter == entry.filter && previous.conditionText == entry.conditionText;
+        });
+        if (found == merged.end()) {
+            merged.push_back(std::move(entry));
+            continue;
+        }
+        if (entry.filter == GuideFilter::Items &&
+            found->changeText.compare(0, 2, L"获得") == 0 &&
+            entry.changeText.compare(0, 2, L"获得") == 0) {
+            found->changeText = L"获得" + found->changeText.substr(2) + L"、" +
+                entry.changeText.substr(2);
+        } else if (found->changeText.find(entry.changeText) == std::wstring::npos) {
+            found->changeText += L"；" + entry.changeText;
+        }
+        found->sourceActions.insert(found->sourceActions.end(),
+            entry.sourceActions.begin(), entry.sourceActions.end());
+        found->text = JoinChapterConditionChange(found->conditionText, found->changeText);
+    }
+    result.entries = std::move(merged);
+}
+
+bool IsTerminalChapterCondition(const std::wstring& condition) {
+    return condition == L"战利品" || condition.find(L"完成本关") != std::wstring::npos ||
+        condition.find(L"全灭敌军") != std::wstring::npos ||
+        (condition.find(L"获取") != std::wstring::npos &&
+         condition.find(L"的条件") != std::wstring::npos);
+}
+
+std::wstring JoinAlternativeCondition(const std::wstring& left, const std::wstring& right) {
+    std::wstring first = left;
+    const bool firstAfter = !first.empty() && first.back() == L'后';
+    const bool secondAfter = !right.empty() && right.back() == L'后';
+    if (firstAfter && secondAfter) first.pop_back();
+    return first + L" 或 " + right;
+}
+
+bool ParseReachCondition(const std::wstring& text, int& x, int& y) {
+    x = 0;
+    y = 0;
+    if (text.find(L" 或 ") != std::wstring::npos) return false;
+    const std::wstring marker = L"到达（";
+    const size_t open = text.find(marker);
+    if (open == std::wstring::npos) return false;
+    size_t cursor = open + marker.size();
+    const auto readNumber = [&](int& value) {
+        const size_t start = cursor;
+        value = 0;
+        while (cursor < text.size() && text[cursor] >= L'0' && text[cursor] <= L'9') {
+            value = value * 10 + static_cast<int>(text[cursor] - L'0');
+            if (value > 9999) return false;
+            ++cursor;
+        }
+        return cursor > start;
+    };
+    if (!readNumber(x)) return false;
+    if (cursor >= text.size() || text[cursor] != L'，') return false;
+    ++cursor;
+    if (!readNumber(y)) return false;
+    if (cursor >= text.size() || text[cursor] != L'）') return false;
+    ++cursor;
+    if (cursor < text.size() && text[cursor] == L'后') ++cursor;
+    return cursor == text.size();
+}
+
+bool SameChapterEvent(const GuideEntry& left, const GuideEntry& right) {
+    if (left.sourceActions.empty() || right.sourceActions.empty()) return false;
+    const GuideActionOrigin& first = left.sourceActions.front().origin;
+    const GuideActionOrigin& second = right.sourceActions.front().origin;
+    return first.event == second.event && first.source == second.source && first.scene == second.scene;
+}
+
+bool CanMergeAlternativeEntry(const GuideEntry& entry) {
+    if (entry.preserveText || entry.hideInAll || entry.changeText.empty()) return false;
+    if (entry.filter != GuideFilter::Status && entry.filter != GuideFilter::Items &&
+        entry.filter != GuideFilter::Story) return false;
+    return !IsTerminalChapterCondition(entry.conditionText);
+}
+
+void MergeAlternativeChapterEntries(GuideResult& result) {
+    std::vector<GuideEntry> merged;
+    for (GuideEntry& entry : result.entries) {
+        if (!CanMergeAlternativeEntry(entry)) {
+            merged.push_back(std::move(entry));
+            continue;
+        }
+        auto target = merged.end();
+        if (entry.filter == GuideFilter::Items) {
+            int reachX = 0, reachY = 0;
+            if (ParseReachCondition(entry.conditionText, reachX, reachY)) {
+                merged.push_back(std::move(entry));
+                continue;
+            }
+            // Item rewards keep the historical global alternative merge: an
+            // identical reward reached from different triggers is still one
+            // acquisition. Pure arrival triggers stay separate so they can be
+            // ordered by map coordinates.
+            target = std::find_if(merged.begin(), merged.end(), [&](const GuideEntry& previous) {
+                int previousX = 0, previousY = 0;
+                return previous.filter == entry.filter && previous.changeText == entry.changeText &&
+                    CanMergeAlternativeEntry(previous) &&
+                    !ParseReachCondition(previous.conditionText, previousX, previousY);
+            });
+        } else {
+            if (!merged.empty() && merged.back().filter == entry.filter &&
+                merged.back().changeText == entry.changeText &&
+                CanMergeAlternativeEntry(merged.back())) {
+                target = merged.end() - 1;
+            }
+            if (target == merged.end()) {
+                target = std::find_if(merged.begin(), merged.end(), [&](const GuideEntry& previous) {
+                    return previous.filter == entry.filter && previous.changeText == entry.changeText &&
+                        CanMergeAlternativeEntry(previous) && SameChapterEvent(previous, entry);
+                });
+            }
+        }
+        if (target == merged.end()) {
+            merged.push_back(std::move(entry));
+            continue;
+        }
+        if (target->conditionText.find(entry.conditionText) == std::wstring::npos &&
+            entry.conditionText.find(target->conditionText) == std::wstring::npos) {
+            target->conditionText = JoinAlternativeCondition(target->conditionText, entry.conditionText);
+            target->text = JoinChapterConditionChange(target->conditionText, target->changeText);
+        }
+        target->sourceActions.insert(target->sourceActions.end(),
+            entry.sourceActions.begin(), entry.sourceActions.end());
+    }
+    result.entries = std::move(merged);
+}
+
+bool ParseChapterTurn(const std::wstring& text, double& turn) {
+    bool found = false;
+    turn = 0;
+    for (size_t at = 0; (at = text.find(L'第', at)) != std::wstring::npos; ++at) {
+        size_t cursor = at + 1;
+        while (cursor < text.size() && text[cursor] == L' ') ++cursor;
+        const size_t digits = cursor;
+        int number = 0;
+        while (cursor < text.size() && text[cursor] >= L'0' && text[cursor] <= L'9') {
+            number = number * 10 + static_cast<int>(text[cursor] - L'0');
+            ++cursor;
+        }
+        if (cursor == digits) continue;
+        while (cursor < text.size() && text[cursor] == L' ') ++cursor;
+        if (text.compare(cursor, 2, L"回合") != 0) continue;
+        cursor += 2;
+        double value = static_cast<double>(number);
+        if (text.compare(cursor, 1, L"前") == 0) value -= 0.5;
+        if (!found || value < turn) {
+            turn = value;
+            found = true;
         }
     }
-    result.entries = std::move(entries);
-    ConsolidateEquivalentEntries(result);
+    return found;
+}
+
+int ChapterPhaseKey(const std::wstring& text) {
+    int phase = 3;
+    if (text.find(L"我军阶段开始") != std::wstring::npos) phase = std::min(phase, 0);
+    if (text.find(L"友军阶段开始") != std::wstring::npos) phase = std::min(phase, 1);
+    if (text.find(L"敌军阶段开始") != std::wstring::npos) phase = std::min(phase, 2);
+    return phase;
+}
+
+void StripCampPrefix(std::wstring& name) {
+    static const wchar_t* prefixes[] = {L"敌军", L"友军", L"我军", L"援军"};
+    for (const wchar_t* prefix : prefixes) {
+        const size_t length = wcslen(prefix);
+        if (name.size() > length && name.compare(0, length, prefix) == 0) {
+            name.erase(0, length);
+            break;
+        }
+    }
+    while (!name.empty() && name.front() == L' ') name.erase(name.begin());
+    while (!name.empty() && name.back() == L' ') name.pop_back();
+}
+
+std::vector<std::wstring> EffectRetreatTokens(const std::wstring& text) {
+    std::vector<std::wstring> tokens;
+    size_t start = 0;
+    while (start <= text.size()) {
+        const size_t end = text.find(L'；', start);
+        std::wstring part = text.substr(start,
+            end == std::wstring::npos ? std::wstring::npos : end - start);
+        StripCampPrefix(part);
+        for (const wchar_t* suffix : {L"死亡", L"撤退"}) {
+            const size_t length = wcslen(suffix);
+            if (part.size() > length && part.compare(part.size() - length, length, suffix) == 0) {
+                std::wstring name = part.substr(0, part.size() - length);
+                StripCampPrefix(name);
+                AddUnique(tokens, name);
+            }
+        }
+        if (end == std::wstring::npos) break;
+        start = end + 1;
+    }
+    return tokens;
+}
+
+std::vector<std::wstring> ConditionRetreatTokens(const std::wstring& text) {
+    std::vector<std::wstring> tokens;
+    for (const wchar_t* suffix : {L"死亡", L"撤退"}) {
+        const size_t length = wcslen(suffix);
+        for (size_t at = 0; (at = text.find(suffix, at)) != std::wstring::npos; at += length) {
+            if (text.compare(at + length, 3, L"未发生") == 0) continue;
+            size_t start = at;
+            while (start > 0) {
+                const wchar_t ch = text[start - 1];
+                if (ch == L'且' || ch == L'，' || ch == L'（' || ch == L' ') break;
+                --start;
+            }
+            std::wstring name = text.substr(start, at - start);
+            StripCampPrefix(name);
+            if (!name.empty() && name.size() <= 16) AddUnique(tokens, name);
+        }
+    }
+    return tokens;
+}
+
+void SortReachItemGroups(GuideResult& result) {
+    std::unordered_map<std::wstring, std::vector<size_t>> groups;
+    for (size_t index = 0; index < result.entries.size(); ++index) {
+        const GuideEntry& entry = result.entries[index];
+        if (entry.filter != GuideFilter::Items) continue;
+        int x = 0, y = 0;
+        if (ParseReachCondition(entry.conditionText, x, y))
+            groups[entry.changeText].push_back(index);
+    }
+    for (auto& group : groups) {
+        std::vector<size_t>& slots = group.second;
+        if (slots.size() < 2) continue;
+        std::vector<std::pair<std::pair<int, int>, size_t>> ordered;
+        ordered.reserve(slots.size());
+        for (size_t index : slots) {
+            int x = 0, y = 0;
+            ParseReachCondition(result.entries[index].conditionText, x, y);
+            ordered.push_back({{x, y}, index});
+        }
+        std::stable_sort(ordered.begin(), ordered.end(),
+            [](const std::pair<std::pair<int, int>, size_t>& left,
+                const std::pair<std::pair<int, int>, size_t>& right) {
+                if (left.first.first != right.first.first)
+                    return left.first.first < right.first.first;
+                if (left.first.second != right.first.second)
+                    return left.first.second < right.first.second;
+                return left.second < right.second;
+            });
+        std::vector<GuideEntry> values;
+        values.reserve(ordered.size());
+        for (const auto& item : ordered)
+            values.push_back(std::move(result.entries[item.second]));
+        for (size_t i = 0; i < slots.size(); ++i)
+            result.entries[slots[i]] = std::move(values[i]);
+    }
+}
+
+void SortChapterEntries(GuideResult& result) {
+    for (GuideFilter filter : {GuideFilter::Status, GuideFilter::Items}) {
+        std::vector<size_t> slots;
+        for (size_t i = 0; i < result.entries.size(); ++i)
+            if (result.entries[i].filter == filter) slots.push_back(i);
+        if (slots.size() < 2) continue;
+        std::vector<GuideEntry> entries;
+        for (size_t slot : slots) entries.push_back(std::move(result.entries[slot]));
+        struct SortKey {
+            double turn = 0;
+            int phase = 3;
+            size_t original = 0;
+        };
+        std::vector<SortKey> keys(entries.size());
+        double maximumTurn = 0;
+        for (size_t i = 0; i < entries.size(); ++i) {
+            keys[i].original = i;
+            keys[i].phase = ChapterPhaseKey(entries[i].conditionText);
+            if (entries[i].conditionText == L"战斗开始时") {
+                keys[i].turn = 0;
+            } else if (IsTerminalChapterCondition(entries[i].conditionText)) {
+                keys[i].turn = 1.0e9;
+            } else if (ParseChapterTurn(entries[i].conditionText, keys[i].turn)) {
+                maximumTurn = std::max(maximumTurn, keys[i].turn);
+            } else {
+                keys[i].turn = maximumTurn + 0.5;
+            }
+        }
+        std::unordered_map<std::wstring, std::vector<size_t>> producers;
+        for (size_t i = 0; i < entries.size(); ++i)
+            for (const std::wstring& token : EffectRetreatTokens(entries[i].changeText))
+                producers[token].push_back(i);
+        std::vector<std::vector<size_t>> edges(entries.size());
+        std::vector<int> indegree(entries.size(), 0);
+        for (size_t i = 0; i < entries.size(); ++i) {
+            for (const std::wstring& token : ConditionRetreatTokens(entries[i].conditionText)) {
+                const auto found = producers.find(token);
+                if (found == producers.end()) continue;
+                for (size_t producer : found->second) {
+                    if (producer == i) continue;
+                    if (std::find(edges[producer].begin(), edges[producer].end(), i) != edges[producer].end())
+                        continue;
+                    edges[producer].push_back(i);
+                    ++indegree[i];
+                }
+            }
+        }
+        const auto before = [&](size_t left, size_t right) {
+            if (keys[left].turn != keys[right].turn) return keys[left].turn < keys[right].turn;
+            if (keys[left].phase != keys[right].phase) return keys[left].phase < keys[right].phase;
+            return keys[left].original < keys[right].original;
+        };
+        std::vector<bool> placed(entries.size(), false);
+        std::vector<size_t> order;
+        order.reserve(entries.size());
+        while (order.size() < entries.size()) {
+            size_t best = entries.size();
+            for (size_t i = 0; i < entries.size(); ++i)
+                if (!placed[i] && indegree[i] == 0 && (best == entries.size() || before(i, best)))
+                    best = i;
+            if (best == entries.size()) {
+                for (size_t i = 0; i < entries.size(); ++i)
+                    if (!placed[i] && (best == entries.size() || before(i, best))) best = i;
+            }
+            placed[best] = true;
+            order.push_back(best);
+            for (size_t next : edges[best]) if (!placed[next] && indegree[next] > 0) --indegree[next];
+        }
+        for (size_t i = 0; i < slots.size(); ++i)
+            result.entries[slots[i]] = std::move(entries[order[i]]);
+    }
+    SortReachItemGroups(result);
 }
 
 std::wstring FileTitle(const std::wstring& path, int number);
@@ -2114,45 +4394,37 @@ GuideResult AnalyzeScenario(const GuideFile& file, const std::wstring& root, con
     if (cancelled) return result;
     std::vector<unsigned char> bytes;
     GuideContext context;
-    context.sourcePath = file.battlefieldPath;
+    std::wstring sourcePath = file.battlefieldPath;
+    if (GetFileAttributesW(sourcePath.c_str()) == INVALID_FILE_ATTRIBUTES)
+        sourcePath = file.path;
+    const bool sourceIsBattlefield = _wcsicmp(sourcePath.c_str(), file.battlefieldPath.c_str()) == 0;
+    context.sourcePath = sourcePath;
     context.diagnostics = &result.diagnostics;
-    const bool readable = ReadFileBytes(file.battlefieldPath, bytes);
+    const bool readable = ReadFileBytes(sourcePath, bytes);
     if (readable && ParseScenarioScript(bytes, context.commands, &cancelled, &result.diagnostics)) {
         result.parsed = true;
         if (cancelled) return result;
         LoadNames(root, context, &cancelled, shared);
         result.resources = context.resources;
         result.hasResources = true;
+        context.scenarioNumber = file.battlefieldNumber;
+        context.scenarioKind = sourceIsBattlefield ? L'S' : L'R';
+        EnsureGuideVariableIndex(root, context, &cancelled);
         RecordUnknownGuideConditions(context);
-        CollectDeployments(context, context.units);
-        AddDialogEntries(context, result);
-        AddAmbushEntries(context, result);
-        AddAiEntries(context, result);
-        AddRewardEntries(context, result);
-        for (auto& entry : result.entries) entry.conditionKey = file.battlefieldPath + L"|" + entry.conditionKey;
-    }
-    // The R rewards are useful even when there is no valid S jump target.
-    // Keep file identity in the key so equal event ordinals in R and S cannot
-    // attach campaign rewards to an unrelated battlefield dialogue.
-    if (!file.isBattlefield && _wcsicmp(file.path.c_str(), file.battlefieldPath.c_str()) != 0) {
-        std::vector<unsigned char> rbytes;
-        GuideContext rcontext;
-        rcontext.sourcePath = file.path;
-        rcontext.diagnostics = &result.diagnostics;
-        std::wstring parseDiagnostics;
-        if (!cancelled && ReadFileBytes(file.path, rbytes) &&
-            ParseScenarioScript(rbytes, rcontext.commands, &cancelled, &parseDiagnostics) && !cancelled) {
-            result.parsed = true;
-            LoadNames(root, rcontext, &cancelled, result.hasResources ? &result.resources : shared);
-            result.resources = rcontext.resources;
-            result.hasResources = true;
-            RecordUnknownGuideConditions(rcontext);
-            const size_t first = result.entries.size();
-            AddRewardEntries(rcontext, result);
-            for (size_t i = first; i < result.entries.size(); ++i)
-                result.entries[i].conditionKey = file.path + L"|" + result.entries[i].conditionKey;
+        if (sourceIsBattlefield) {
+            CollectDeployments(context, context.units);
+            AddDialogEntries(context, result);
+            AddAmbushEntries(context, result);
+            AddAiEntries(context, result);
+            AddRewardEntries(context, result);
+            AddRStoryForBattlefield(file, root, result, cancelled, shared);
+        } else {
+            AddRStoryEntries(context, result);
         }
-        result.diagnostics += parseDiagnostics;
+        for (auto& entry : result.entries) {
+            entry.conditionKey = sourcePath + L"|" + entry.conditionKey;
+            entry.mergeConditionKey = sourcePath + L"|" + entry.mergeConditionKey;
+        }
     }
     if (persistDiagnostics) PersistGuideDiagnostics(root, result.diagnostics);
     if (!result.parsed) result.readStatus = readable ? L"剧本解析失败，请检查剧本格式与攻略诊断。" : L"攻略剧本文件不可读。";
@@ -2160,7 +4432,10 @@ GuideResult AnalyzeScenario(const GuideFile& file, const std::wstring& root, con
         result.readStatus = L"名称表尚未完整就绪，缺失名称使用明确的 ID 回退；进入战场或读档后可重新打开攻略。";
     else if (result.diagnostics.find(L"name-missing:") != std::wstring::npos)
         result.readStatus = L"部分名称缺失，相应事件保留并使用 ID 回退。";
-    MergeAndPruneNarrativeEntries(result);
+    AttachNarrativeNotes(result);
+    MergeChapterEntries(result);
+    MergeAlternativeChapterEntries(result);
+    SortChapterEntries(result);
     return result;
 }
 
@@ -2243,6 +4518,14 @@ bool ResolveBattlefieldPath(const std::wstring& scenarioPath, const std::wstring
     if (!ParseScenarioName(scenarioPath, kind, number)) return false;
     if (kind == L'S') {
         battlefieldPath = scenarioPath;
+        battlefieldNumber = number;
+        return true;
+    }
+    // R_NN belongs to S_NN.  Prefer the same-number battlefield before
+    // falling back to an arbitrary jump target.
+    const std::wstring sameNumber = ScenarioPath(root, L'S', number);
+    if (FileExists(sameNumber)) {
+        battlefieldPath = sameNumber;
         battlefieldNumber = number;
         return true;
     }
@@ -2708,26 +4991,36 @@ std::wstring RenderGuideText(const GuideResult& result, GuideFilter filter,
     if (result.authored) return result.title + L"\r\n" + result.authoredBody;
     std::wstring output = result.title + L"\r\n";
     if (!result.readStatus.empty()) output += result.readStatus + L"\r\n";
-    const GuideFilter filters[] = {GuideFilter::Dialog, GuideFilter::Ambush, GuideFilter::Ai, GuideFilter::Rewards};
-    const wchar_t* headings[] = {L"一、人物对话与单挑", L"二、伏兵", L"三、部队 AI 与控制变化", L"四、状态与奖惩"};
+    const GuideFilter filters[] = {GuideFilter::Story, GuideFilter::Dialog,
+        GuideFilter::Duel, GuideFilter::Status, GuideFilter::Items};
+    const wchar_t* headings[] = {L"一、剧情：", L"二、对话：", L"三、单挑：",
+        L"四、状态变更：", L"五、道具获取："};
     bool any = false;
     for (size_t group = 0; group < _countof(filters); ++group) {
         if (filter != GuideFilter::All && filter != filters[group]) continue;
         std::vector<std::wstring> lines;
         for (const GuideEntry& entry : result.entries) {
-            if (entry.filter == filters[group] &&
-                !(filter == GuideFilter::All && entry.hideInAll)) lines.push_back(entry.text);
+            if (entry.filter == filters[group]) lines.push_back(entry.text);
         }
         if (lines.empty()) continue;
-        std::wstring section = std::wstring(headings[group]) + L"\r\n";
-        bool sectionHasEntry = false;
-        for (const std::wstring& line : lines) {
-            const std::wstring rendered = L"  " + line + L"\r\n";
-            if (output.size() + section.size() + rendered.size() + 2 > maximum) break;
-            section += rendered;
-            sectionHasEntry = true;
+        std::wstring section = std::wstring(headings[group]);
+        if (filters[group] == GuideFilter::Dialog || filters[group] == GuideFilter::Duel) {
+            std::wstring joined;
+            for (const std::wstring& line : lines) {
+                if (!joined.empty()) joined += L"   ";
+                joined += line;
+            }
+            section += L" " + joined + L"\r\n";
+        } else {
+            section += L"\r\n";
+            for (const std::wstring& line : lines) {
+                const std::wstring rendered = L" " + line + L"\r\n";
+                if (output.size() + section.size() + rendered.size() + 2 > maximum) break;
+                section += rendered;
+            }
         }
-        if (!sectionHasEntry) continue;
+        if (section.size() <= std::wstring(headings[group]).size() + 1) continue;
+        if (output.size() + section.size() + 2 > maximum) break;
         any = true;
         output += section;
     }
@@ -3378,7 +5671,7 @@ bool BuildGuideStatsForTest(const wchar_t* scenarioPath, const wchar_t* gameRoot
             std::wstring conditions;
             bool simpleAdjacent = false;
             std::pair<int, int> adjacent;
-            if (RenderConditions(context, command.conditions, conditions, simpleAdjacent, adjacent)) {
+            if (RenderConditions(context, command.conditions, conditions, simpleAdjacent, adjacent, &command)) {
                 ++stats.conditionedAmbushCommands;
                 bool matched = false;
                 for (const GuideUnit& unit : context.units) {
@@ -3405,13 +5698,33 @@ bool BuildGuideStatsForTest(const wchar_t* scenarioPath, const wchar_t* gameRoot
     AddAmbushEntries(context, result);
     AddAiEntries(context, result);
     AddRewardEntries(context, result);
-    MergeAndPruneNarrativeEntries(result);
+    AttachNarrativeNotes(result);
+    MergeChapterEntries(result);
+    MergeAlternativeChapterEntries(result);
+    SortChapterEntries(result);
     for (const GuideEntry& entry : result.entries) {
         if (entry.filter == GuideFilter::Dialog) ++stats.dialogEntries;
-        if (entry.filter == GuideFilter::Ambush) ++stats.ambushEntries;
-        if (entry.filter == GuideFilter::Ai) ++stats.aiEntries;
-        if (entry.filter == GuideFilter::Rewards) ++stats.rewardEntries;
+        if (entry.filter == GuideFilter::Duel) ++stats.duelEntries;
+        if (entry.filter == GuideFilter::Status) ++stats.statusEntries;
+        if (entry.filter == GuideFilter::Items) ++stats.itemEntries;
     }
+    wchar_t storyKind = 0;
+    int storyNumber = -1;
+    if (ParseScenarioName(scenarioPath, storyKind, storyNumber) && storyKind == L'S') {
+        GuideFile storyFile;
+        storyFile.path = scenarioPath;
+        storyFile.battlefieldPath = scenarioPath;
+        storyFile.battlefieldNumber = storyNumber;
+        storyFile.isBattlefield = true;
+        std::atomic<bool> neverCancelled{false};
+        AddRStoryForBattlefield(storyFile, gameRoot, result, neverCancelled, nullptr);
+        MergeAlternativeChapterEntries(result);
+        SortChapterEntries(result);
+        for (const GuideEntry& entry : result.entries)
+            if (entry.filter == GuideFilter::Story) ++stats.storyEntries;
+    }
+    stats.stateEntries = stats.statusEntries;
+    stats.rewardEntries = stats.itemEntries;
     return true;
 }
 
@@ -3427,6 +5740,12 @@ bool BuildGuideScriptTextForTest(const std::vector<unsigned char>& bytes,
     if (!ParseScenarioScript(bytes, context.commands, nullptr, &diagnostics)) return false;
     for (size_t i = 0; i < people.size(); ++i) if (!people[i].empty())
         context.people[static_cast<int>(i)] = people[i];
+    context.scenarioNumber = -1;
+    context.scenarioKind = L'S';
+    auto variableIndex = std::make_shared<GuideVariableIndex>();
+    BuildGuideVariableIndexFromCommands(context.commands, L'S', -1, context, *variableIndex);
+    FinalizeGuideVariableIndex(*variableIndex);
+    context.variableIndex = variableIndex;
     RecordUnknownGuideConditions(context);
     GuideResult result;
     result.title = L"简易攻略";
@@ -3435,7 +5754,10 @@ bool BuildGuideScriptTextForTest(const std::vector<unsigned char>& bytes,
     AddAmbushEntries(context, result);
     AddAiEntries(context, result);
     AddRewardEntries(context, result);
-    MergeAndPruneNarrativeEntries(result);
+    AttachNarrativeNotes(result);
+    MergeChapterEntries(result);
+    MergeAlternativeChapterEntries(result);
+    SortChapterEntries(result);
     text = RenderGuideText(result, GuideFilter::All);
     return true;
 }
@@ -3445,5 +5767,43 @@ bool CaptureGuideResourcesForTest(const wchar_t* root, BattleResourceSnapshot& s
     if (!root) return false;
     snapshot = CaptureGuideResources(root);
     return snapshot.peopleReady || snapshot.itemsReady;
+}
+
+bool BuildGuideRStoryTextForTest(const std::vector<unsigned char>& bytes,
+    const std::vector<std::wstring>& people, const std::vector<std::wstring>& items,
+    std::wstring& text, std::wstring& diagnostics, const std::vector<int>* itemKinds) {
+    text.clear();
+    diagnostics.clear();
+    GuideContext context;
+    context.sourcePath = L"synthetic-r.eex";
+    context.diagnostics = &diagnostics;
+    if (!ParseScenarioScript(bytes, context.commands, nullptr, &diagnostics)) return false;
+    for (size_t i = 0; i < people.size(); ++i)
+        if (!people[i].empty()) context.people[static_cast<int>(i)] = people[i];
+    for (size_t i = 0; i < items.size(); ++i)
+        if (!items[i].empty()) context.items[static_cast<int>(i)] = items[i];
+    if (itemKinds) {
+        for (size_t i = 0; i < itemKinds->size(); ++i) {
+            GuideItemFlags flags;
+            flags.known = true;
+            const int kind = (*itemKinds)[i];
+            flags.treasure = kind == 1 || kind == 4;
+            flags.auxiliary = kind == 2;
+            flags.consumable = kind == 4;
+            context.itemFlags[static_cast<int>(i)] = flags;
+        }
+    }
+    context.scenarioNumber = -1;
+    context.scenarioKind = L'R';
+    auto variableIndex = std::make_shared<GuideVariableIndex>();
+    BuildGuideVariableIndexFromCommands(context.commands, L'R', -1, context, *variableIndex);
+    FinalizeGuideVariableIndex(*variableIndex);
+    context.variableIndex = variableIndex;
+    GuideResult result;
+    result.title = L"简易攻略";
+    AddRStoryEntries(context, result);
+    MergeAlternativeChapterEntries(result);
+    text = RenderGuideText(result, GuideFilter::All);
+    return true;
 }
 #endif

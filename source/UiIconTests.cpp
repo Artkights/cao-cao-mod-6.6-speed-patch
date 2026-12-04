@@ -9,6 +9,7 @@ HWND gMainWindow = nullptr;
 HWND gDialog = nullptr;
 
 void CommitSettings() { SyncConfig(); }
+void NotifySilent(const wchar_t*, const std::wstring&) {}
 bool SaveSettings() { return true; }
 
 int wmain() {
