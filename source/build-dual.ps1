@@ -3,14 +3,68 @@ $ErrorActionPreference = 'Stop'
 $sourceRoot = $PSScriptRoot
 $buildRoot = if ($BuildDirectory) { [IO.Path]::GetFullPath($BuildDirectory) } else { Join-Path $sourceRoot 'build' }
 $vcvars = 'C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Auxiliary\Build\vcvars32.bat'
-if (!(Test-Path -LiteralPath $vcvars)) { throw 'Visual Studio 2022 x86 toolchain not found.' }
-$toolEnvironment = & $env:ComSpec /d /c ('call "{0}" >nul && set' -f $vcvars)
-if ($LASTEXITCODE) { throw 'Unable to initialize the x86 toolchain.' }
-foreach ($line in $toolEnvironment) {
-    $separator = $line.IndexOf('=')
-    if ($separator -gt 0) {
-        [Environment]::SetEnvironmentVariable($line.Substring(0, $separator), $line.Substring($separator + 1), 'Process')
+if (Test-Path -LiteralPath $vcvars) {
+    $toolEnvironment = & $env:ComSpec /d /c ('call "{0}" >nul && set' -f $vcvars)
+    foreach ($line in $toolEnvironment) {
+        $separator = $line.IndexOf('=')
+        if ($separator -gt 0) {
+            [Environment]::SetEnvironmentVariable($line.Substring(0, $separator), $line.Substring($separator + 1), 'Process')
+        }
     }
+}
+if (!(Get-Command cl.exe -ErrorAction SilentlyContinue)) {
+    throw 'Visual Studio 2022 x86 toolchain not found.'
+}
+# vcvars32 resolves the Windows SDK through reg.exe.  Sandboxes that blacklist
+# reg.exe leave WindowsSdkDir empty, so the toolchain looks complete while every
+# compile fails on <windows.h>.  Locate the SDK on disk and extend the search
+# paths when they are missing (the SDK may also live on a non-system drive).
+function Resolve-WindowsSdk {
+    $roots = @()
+    if ($env:WindowsSdkDir) { $roots += $env:WindowsSdkDir }
+    foreach ($drive in @('C:', 'D:', 'E:', 'F:')) {
+        foreach ($prefix in @('\Program Files (x86)', '\Program Files')) {
+            $roots += ($drive + $prefix + '\Windows Kits\10')
+        }
+        $roots += ($drive + '\Windows Kits\10')
+    }
+    foreach ($root in $roots) {
+        $includeRoot = Join-Path $root 'Include'
+        if (!(Test-Path -LiteralPath $includeRoot)) { continue }
+        $versions = Get-ChildItem -LiteralPath $includeRoot -Directory -Filter '10.*' -ErrorAction SilentlyContinue |
+            Sort-Object Name -Descending
+        foreach ($version in $versions) {
+            $umHeader = Join-Path $version.FullName 'um\windows.h'
+            $umLib = Join-Path $root ('Lib\' + $version.Name + '\um\x86\kernel32.lib')
+            if ((Test-Path -LiteralPath $umHeader) -and (Test-Path -LiteralPath $umLib)) {
+                return [pscustomobject]@{ Root = $root; Version = $version.Name }
+            }
+        }
+    }
+    return $null
+}
+if (!$env:INCLUDE -or $env:INCLUDE -notmatch '\\um') {
+    $sdk = Resolve-WindowsSdk
+    if (!$sdk) { throw 'Windows SDK 10 headers not found.' }
+    $sdkInclude = Join-Path $sdk.Root ('Include\' + $sdk.Version)
+    $sdkLib = Join-Path $sdk.Root ('Lib\' + $sdk.Version)
+    $sdkPaths = @(
+        (Join-Path $sdkInclude 'ucrt'),
+        (Join-Path $sdkInclude 'shared'),
+        (Join-Path $sdkInclude 'um'),
+        (Join-Path $sdkInclude 'winrt'))
+    $libPaths = @((Join-Path $sdkLib 'ucrt\x86'), (Join-Path $sdkLib 'um\x86'))
+    $env:INCLUDE = (($sdkPaths + @($env:INCLUDE)) | Where-Object { $_ }) -join ';'
+    $env:LIB = (($libPaths + @($env:LIB)) | Where-Object { $_ }) -join ';'
+    $env:WindowsSdkDir = $sdk.Root + '\'
+    $env:WindowsSDKVersion = $sdk.Version + '\'
+    $sdkBin = Join-Path $sdk.Root ('bin\' + $sdk.Version + '\x86')
+    if (Test-Path -LiteralPath (Join-Path $sdkBin 'rc.exe')) {
+        $env:PATH = $sdkBin + ';' + $env:PATH
+    } else {
+        throw 'rc.exe not found in the Windows SDK.'
+    }
+    Write-Output ("Windows SDK fallback: {0} {1}" -f $sdk.Root, $sdk.Version)
 }
 function Invoke-Native([string]$Program, [string[]]$ToolArguments) {
     & $Program @ToolArguments
@@ -80,15 +134,29 @@ foreach ($generation in @('64','65','66')) {
                 @{Name='MenuUninstallHarness'; Files=@('MenuUninstallHarness.cpp')},
                 @{Name='InstallerLocationHarness'; Files=@('InstallerLocationHarness.cpp')}
             )
-            foreach ($test in $testSets) {
-                if ($TestNames.Count -and $test.Name -notin $TestNames) { continue }
+            $selectedTests = @($testSets | Where-Object { !$TestNames.Count -or $_.Name -in $TestNames })
+            foreach ($test in $selectedTests) {
                 # Guide and the statistics model share the EEX decoder. Keep
                 # every standalone harness linked to the production parser.
                 if ('ScenarioScript.cpp' -notin $test.Files -and
                     ('Guide.cpp' -in $test.Files -or 'BattleStats.cpp' -in $test.Files)) {
                     $test.Files += 'ScenarioScript.cpp'
                 }
-                $testArguments = $compilerOptions + $generationOptions + @('/DXA66_TEST','/WX') + (Source-Paths $test.Files)
+            }
+            # Compile each translation unit once per profile and keep test
+            # objects separate from the production DLL's objects.
+            if ($selectedTests.Count) {
+                $units = @($selectedTests | ForEach-Object { $_.Files } | Sort-Object -Unique)
+                New-Item -ItemType Directory -Force -Path 'test-obj' | Out-Null
+                Push-Location 'test-obj'
+                try {
+                    Invoke-Native 'cl.exe' ($compilerOptions + $generationOptions + @('/DXA66_TEST','/c') + (Source-Paths $units))
+                } finally { Pop-Location }
+            }
+            foreach ($test in $selectedTests) {
+                $testArguments = @('/nologo') + @($test.Files | ForEach-Object {
+                    Join-Path 'test-obj' ([IO.Path]::ChangeExtension($_, '.obj'))
+                })
                 if ($test.Resource) { $testArguments += 'Ui.res' }
                 Invoke-Native 'cl.exe' ($testArguments + @(('/Fe:' + $test.Name + '.exe'),'/link') + $libraries)
             }

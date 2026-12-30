@@ -2,11 +2,25 @@
 #include "Legacy64.h"
 #include "Legacy64Data.inc"
 #include "EngineIo.h"
+#include <stdint.h>
 
 // Upstream reference: Puluomiyuhun/Patch-for-CaoCaoZhuan (v0.61), mydialog.h,
 // version == 64 branches of stage_speed()/optimization()/routine().  Every
-// address, byte and control-flow decision below mirrors that source; the
-// extracted byte tables in Legacy64Data.inc were generated from it verbatim.
+// address and control-flow decision below mirrors that source; the extracted
+// byte tables in Legacy64Data.inc were generated from it verbatim.
+//
+// Two deliberate deviations, both forced by MOD engines that rewrote the same
+// instructions the upstream patch assumed:
+//
+//  * The injected stage stub is *generated* from the operands EngineLayout
+//    resolved and signature-checked for this build (speed variable, delay
+//    helper, wait probe, phase byte) instead of being copied verbatim.  The
+//    upstream bytes encode the stock 6.4 helpers; on a build that relocated
+//    them the copy returns into the pushed arguments and crashes.
+//  * Every "switch is off" branch rolls the range back to the baseline captured
+//    at initialize time instead of writing the upstream offsets.  The upstream
+//    tables are stock-6.4 constants, so writing them silently reverts whatever
+//    the MOD changed at the same byte.
 
 namespace {
 
@@ -93,6 +107,18 @@ struct RangeState {
 };
 
 RangeState gStates[kRangeCount] = {};
+
+// Operands of the injected stage stub.  Filled from EngineLayout before any
+// apply; the stub is only built when all four are known.
+struct StageOperands {
+    uintptr_t speed = 0;
+    uintptr_t sleep = 0;
+    uintptr_t deadline = 0;
+    uintptr_t phase = 0;
+    bool valid = false;
+};
+StageOperands gStageOperands;
+
 bool gLegacyInitialized = false;
 bool gLegacyFailed = false;
 bool gConflictSkipped = false;
@@ -171,6 +197,7 @@ bool ValidateOwnership() {
 // leaves alone (the injected stage code when the phase switch is turned off,
 // the save/load handler when its switch is off, ...) stay exactly as they are.
 void MarkByte(uintptr_t address, BYTE value);
+void MarkRestoreRange(uintptr_t address, size_t length);
 
 void Begin() {
     for (size_t i = 0; i < kRangeCount; ++i) {
@@ -180,9 +207,10 @@ void Begin() {
     }
     gConflictSkipped = false;
     gLegacyError[0] = 0;
-    // Upstream Init() also records the detected engine version (4 for 6.4) at
-    // 0x48B000; it is part of every apply so initialization stays read-only.
-    MarkByte(0x48B000, 4);
+    // Upstream Init() also stored the detected engine version (4 for 6.4) at
+    // 0x48B000.  The byte is not a version flag here: the engine pushes
+    // 0x48B000 as a string buffer at 0x481623, so writing 4 would corrupt it.
+    // The store is dropped entirely.
 }
 
 void Mark(uintptr_t address, const BYTE* bytes, size_t length) {
@@ -214,6 +242,23 @@ void MarkBytes(uintptr_t address, const BYTE* bytes, size_t length) {
 
 void MarkNops(uintptr_t address, size_t length) {
     for (size_t i = 0; i < length; ++i) MarkByte(address + i, 0x90);
+}
+
+// "Switch is off" path: put the bytes that were live at initialize time back.
+// The upstream patch wrote its own stock-6.4 tables here, which on a MOD engine
+// either reverts a value the MOD tuned (洗隋 0x452789 is 0x19, not 0x32) or
+// re-inserts an instruction the MOD replaced with NOPs (0x45E11E).
+void MarkRestoreRange(uintptr_t address, size_t length) {
+    for (size_t offset = 0; offset < length; ++offset) {
+        const uintptr_t here = address + offset;
+        const int index = RangeFor(here);
+        if (index < 0) continue;      // not a legacy-owned address
+        RangeState& state = gStates[index];
+        if (!state.active) continue;
+        const size_t position = here - kRanges[index].address;
+        state.desired[position] = state.original[position];
+        state.touched[position] = true;
+    }
 }
 
 struct PendingWrite {
@@ -271,6 +316,7 @@ bool Commit() {
         const RangeSpec& spec = kRanges[pending.range];
         RangeState& state = gStates[pending.range];
         if (!EngineReadRange(spec.address, state.previous, spec.length)) {
+            Legacy64UndoLastApply();
             SetLegacyError(L"旧版兼容范围读取失败，本次设置未写入。");
             failed = true;
             break;
@@ -312,28 +358,98 @@ bool Commit() {
     return true;
 }
 
-void MarkStage(const Settings& settings) {    const unsigned value0 = settings.phaseFlags[0] ? static_cast<unsigned>(settings.phase[0]) : 80;
+// The injected stub is a copy of the engine's own "wait by speed" function with
+// the phase divider spliced in, so four of its operands are build-specific:
+//   [0x07] speed variable  - where the engine keeps the wait speed
+//   [0x15] phase byte      - current side (own / ally / enemy)
+//   [0x57] delay call      - rel32 from the stub address to the delay helper
+//   [0x65] wait-probe call - rel32 from the stub address to the wait probe
+// EngineLayout resolves and signature-checks all four (0x422B33 for 洗隋:
+// speed 0x4CE7BC, delay 0x4298F6, probe 0x421DF2), so the bytes are generated
+// rather than copied from the stock-6.4 table.
+constexpr uintptr_t kStageCodeAddress = 0x4750DB;
+constexpr size_t kStageSpeedOffset = 0x07;
+constexpr size_t kStagePhaseOffset = 0x15;
+constexpr size_t kStageSleepCall = 0x57;
+constexpr size_t kStageDeadlineCall = 0x65;
+
+void WriteImm32(BYTE* out, uintptr_t value) {
+    for (int byte = 0; byte < 4; ++byte)
+        out[byte] = static_cast<BYTE>((value >> (8 * byte)) & 0xFF);
+}
+
+bool WriteRel32At(BYTE* code, size_t opcodeOffset, uintptr_t target) {
+    if (!target) return false;
+    const long long displacement = static_cast<long long>(target) -
+        static_cast<long long>(kStageCodeAddress + opcodeOffset + 5);
+    if (displacement < -2147483648LL || displacement > 2147483647LL) return false;
+    const int32_t value = static_cast<int32_t>(displacement);
+    memcpy(code + opcodeOffset + 1, &value, sizeof(value));
+    return true;
+}
+
+// The template must still be the upstream 115-byte block: if a future edit
+// moves the operands the generated stub would silently corrupt the engine.
+bool StageTemplateOk() {
+    static const BYTE kSpeedPrefix[] = {0x0F, 0xB7, 0x0D};
+    static const BYTE kDeadlinePrefix[] = {0x8B, 0x4D, 0xFC, 0xE8};
+    return sizeof(kStageCode) == 115 &&
+        memcmp(kStageCode + kStageSpeedOffset - 3, kSpeedPrefix, sizeof(kSpeedPrefix)) == 0 &&
+        kStageCode[kStagePhaseOffset - 1] == 0xA0 &&
+        kStageCode[kStageSleepCall] == 0xE8 &&
+        memcmp(kStageCode + kStageDeadlineCall - 3, kDeadlinePrefix, sizeof(kDeadlinePrefix)) == 0;
+}
+
+bool StageBuildable() {
+    return gStageOperands.valid && StageTemplateOk();
+}
+
+bool BuildStageCode(const StageOperands& operands, BYTE* out) {
+    if (!operands.valid || !StageTemplateOk()) return false;
+    memcpy(out, kStageCode, sizeof(kStageCode));
+    WriteImm32(out + kStageSpeedOffset, operands.speed);
+    WriteImm32(out + kStagePhaseOffset, operands.phase);
+    return WriteRel32At(out, kStageSleepCall, operands.sleep) &&
+        WriteRel32At(out, kStageDeadlineCall, operands.deadline);
+}
+
+bool MarkStage(const Settings& settings) {
+    const unsigned value0 = settings.phaseFlags[0] ? static_cast<unsigned>(settings.phase[0]) : 80;
     const unsigned value1 = settings.phaseFlags[1] ? static_cast<unsigned>(settings.phase[1]) : 80;
     const unsigned value2 = settings.phaseFlags[2] ? static_cast<unsigned>(settings.phase[2]) : 80;
+    BYTE code[sizeof(kStageCode)] = {};
+    if (!BuildStageCode(gStageOperands, code)) {
+        SetLegacyError(L"阶段加速等待函数结构与补丁不一致，已停用阶段加速。");
+        return false;
+    }
     MarkValue(0x475200, value0, 4);
     MarkValue(0x475204, value1, 4);
     MarkValue(0x475208, value2, 4);
-    MarkBytes(0x4750DB, kStageCode, sizeof(kStageCode));
+    MarkBytes(kStageCodeAddress, code, sizeof(code));
+    return true;
 }
 
 void MarkOptimize(const Settings& settings) {
     // [0] 暴击不语
-    MarkByte(0x452789, settings.optCheck[0] ? 0x00 : 0x32);
+    if (settings.optCheck[0]) MarkByte(0x452789, 0x00);
+    else MarkRestoreRange(0x452789, 1);
     // [1] 省略攻击动作 (6.4 second address)
-    MarkByte(0x404388, settings.optCheck[1] ? 0xC3 : 0x55);
-    MarkByte(0x4214A1, settings.optCheck[1] ? 0xC3 : 0x55);
+    if (settings.optCheck[1]) {
+        MarkByte(0x404388, 0xC3);
+        MarkByte(0x4214A1, 0xC3);
+    } else {
+        MarkRestoreRange(0x404388, 1);
+        MarkRestoreRange(0x4214A1, 1);
+    }
     // [2] buff固定三回合
     if (settings.optCheck[2]) MarkNops(0x43C9A2, 21);
-    else MarkBytes(0x43C9A2, kBuffNative, sizeof(kBuffNative));
+    else MarkRestoreRange(0x43C9A2, sizeof(kBuffNative));
     // [3] 取消浮动伤害
-    MarkByte(0x412CC7, settings.optCheck[3] ? 0x00 : 0x07);
-    // 血条显示比例 (always written)
-    MarkByte(0x43EC50, static_cast<BYTE>(settings.optEdit[0] * 2 / 5 + 1));
+    if (settings.optCheck[3]) MarkByte(0x412CC7, 0x00);
+    else MarkRestoreRange(0x412CC7, 1);
+    // 血条显示比例，默认值保留原生阈值
+    if (settings.optEdit[0] == 100) MarkRestoreRange(0x43EC50, 1);
+    else MarkByte(0x43EC50, static_cast<BYTE>(settings.optEdit[0] * 2 / 5 + 1));
     // 功勋加成 (always written).  The native sequence is `6A 32` = push 0x32;
     // 0x44D52E is the opcode, so the value belongs to the immediate at 0x44D52F.
     // Writing the opcode re-decodes the whole block and crashes the 332 merit
@@ -348,14 +464,14 @@ void MarkOptimize(const Settings& settings) {
         if (LOBYTE(settings.hotkeys[5])) MarkByte(0x41B00E, LOBYTE(settings.hotkeys[5]));
         if (LOBYTE(settings.hotkeys[6])) MarkByte(0x41B01A, LOBYTE(settings.hotkeys[6]));
     } else {
-        MarkBytes(0x4132FF, kSaveLoadOff, sizeof(kSaveLoadOff));
+        MarkRestoreRange(0x4132FF, sizeof(kSaveLoadOff));
     }
     // [7]/[8] 结束回合提示
     if (settings.optCheck[7]) {
         MarkBytes(0x44E602, kTurnNoticeOn, sizeof(kTurnNoticeOn));
         if (settings.optCheck[8]) MarkByte(0x44E603, 1);
     } else {
-        MarkBytes(0x44E602, kTurnNoticeOff, sizeof(kTurnNoticeOff));
+        MarkRestoreRange(0x44E602, sizeof(kTurnNoticeOff));
     }
     // [9] 战前换位
     if (settings.optCheck[9]) {
@@ -366,7 +482,7 @@ void MarkOptimize(const Settings& settings) {
         MarkBytes(0x415DC2, kSwapJump4, sizeof(kSwapJump4));
         MarkBytes(0x423C4E, kSwapGate, sizeof(kSwapGate));
     } else {
-        MarkNops(0x43D79C, 9);
+        MarkRestoreRange(0x43D79C, 9);
     }
     // [10] 战前仓库
     if (settings.optCheck[10]) {
@@ -374,11 +490,11 @@ void MarkOptimize(const Settings& settings) {
         MarkBytes(0x459300, kStoreCode, sizeof(kStoreCode));
         MarkByte(0x459341, 0x43);
     } else {
-        MarkBytes(0x43D7ED, kStoreOff, sizeof(kStoreOff));
+        MarkRestoreRange(0x43D7ED, sizeof(kStoreOff));
     }
     // [11] 仓管不语 (version >= 64)
     if (settings.optCheck[11]) MarkNops(0x419796, 28);
-    else MarkBytes(0x419796, kStorekeeperOff, sizeof(kStorekeeperOff));
+    else MarkRestoreRange(0x419796, sizeof(kStorekeeperOff));
     // Everything below belongs to the version <= 64 continuation (6.4 runs it).
     BYTE probe = 0;
     const bool showJiqi = !EngineReadRange(0x413218, &probe, 1) || probe != 0x90;
@@ -436,22 +552,19 @@ void MarkOptimize(const Settings& settings) {
         MarkByte(0x4593FD, 0x4A);
         MarkByte(0x459400, 0x30);
     } else if (gQiLayoutSupported) {
-        MarkByte(0x43B4FD, 0x55);
-        MarkByte(0x4131D4, 0x14);
-        MarkByte(0x4131FB, 0xEC);   // version <= 64
-        MarkByte(0x413206, 0xF0);
-        if (showJiqi) {
-            MarkByte(0x41322C, 0xF4);
-            MarkByte(0x41323E, 0xF8);
-        } else {
-            MarkByte(0x413214, 0xF4);
-            MarkByte(0x413217, 0xF8);
-        }
-        MarkBytes(0x41323F, kQiHideRedir, sizeof(kQiHideRedir));
-        MarkBytes(0x4404BE, kQiOff2, sizeof(kQiOff2));
-        MarkBytes(0x40612D, kQiOffEntry, sizeof(kQiOffEntry));
-        MarkBytes(0x405ED5, kQiOffGate, sizeof(kQiOffGate));
-        MarkBytes(0x43B4EC, kQiOffExit, sizeof(kQiOffExit));
+        // 集气 off: roll every byte the enabled branch may touch back to the
+        // captured baseline.  Upstream restored only the *selected* show/hide
+        // pair, which left the other pair carrying the enabled pattern; the
+        // baseline restore covers both pairs and does not depend on the stock
+        // 6.4 values.
+        static const uintptr_t kQiLayoutBytes[] = {0x43B4FD, 0x4131D4, 0x4131FB,
+            0x413206, 0x413214, 0x413217, 0x41322C, 0x41323E};
+        for (uintptr_t address : kQiLayoutBytes) MarkRestoreRange(address, 1);
+        MarkRestoreRange(0x41323F, sizeof(kQiHideRedir));
+        MarkRestoreRange(0x4404BE, sizeof(kQiOff2));
+        MarkRestoreRange(0x40612D, sizeof(kQiOffEntry));
+        MarkRestoreRange(0x405ED5, sizeof(kQiOffGate));
+        MarkRestoreRange(0x43B4EC, sizeof(kQiOffExit));
     }
     // [16] 每关清气 / [17] 亡者不鞭 both live inside the 集气 layout, so they
     // follow the same availability rule.
@@ -460,7 +573,7 @@ void MarkOptimize(const Settings& settings) {
             MarkBytes(0x412233, kClearOn, sizeof(kClearOn));
             MarkBytes(0x45E225, kClearCode, sizeof(kClearCode));
         } else {
-            MarkBytes(0x412233, kClearOff, sizeof(kClearOff));
+            MarkRestoreRange(0x412233, sizeof(kClearOff));
         }
         // [17] 亡者不鞭 (version >= 63)
         if (settings.optCheck[17]) {
@@ -472,22 +585,35 @@ void MarkOptimize(const Settings& settings) {
                 MarkBytes(0x45E1FF, kDeadOnBCode, sizeof(kDeadOnBCode));
             }
         } else {
+            // The upstream restore stops one byte short of the last instruction
+            // (the "5-byte quirk"); the baseline restore keeps exactly that
+            // length so the overlaid tail stays as the enabled state left it.
             if (settings.optCheck[12] || settings.optCheck[13])
-                MarkBytes(0x45E125, kDeadOffA, sizeof(kDeadOffA));
+                MarkRestoreRange(0x45E125, sizeof(kDeadOffA));
             else
-                MarkBytes(0x45E11E, kDeadOffB, sizeof(kDeadOffB));   // 5-byte quirk
+                MarkRestoreRange(0x45E11E, sizeof(kDeadOffB));
         }
     }
 }
 
 void MarkRoutine(const Settings& settings) {
-    const uintptr_t base = 0x501A65;
-    MarkByte(base, settings.rouCheck[0] ? 0x00 : 0x01);
-    for (int i = 1; i <= 7; ++i) MarkByte(base + i, settings.rouCheck[i] ? 0x01 : 0x00);
-    for (int i = 8; i <= 10; ++i) MarkByte(base + 1 + i, settings.rouCheck[i] ? 0x01 : 0x00);
-    MarkByte(0x41333E, settings.rouCheck[11] ? 0xEB : 0x73);
+    // 0x501A65..0x501A70 is the engine's own "initial environment" option array,
+    // not a patch-owned switch bank:
+    //   slot 0 = 不显示生命条 - the engine skips the whole draw at 0x43EBFC
+    //            (`cmp byte [0x501A65],0 / jne skip`), so writing 1 hides every
+    //            HP bar while the in-game option screen shows the box checked.
+    //   slots 3/4/5/9 ship as 01 in this base (显示双爆 / 地形适应 / 自动存档 /
+    //            敌军仇恨), so writing 0 silently clears four MOD defaults.
+    // The upstream dialog had a "常规设置" page for them; the current UI does
+    // not, so there is no user intent to express and the block is left alone.
+    // pl_06.ini lines 52..64 keep the upstream layout for config compatibility
+    // but no longer reach the engine.
+    // The two code points below are switch-driven and byte-identical to the
+    // native bytes when off, so they stay.
+    if (settings.rouCheck[11]) MarkByte(0x41333E, 0xEB);
+    else MarkRestoreRange(0x41333E, 1);
     if (settings.rouCheck[12]) MarkNops(0x413383, 7);
-    else MarkBytes(0x413383, kRoutineOff, sizeof(kRoutineOff));   // 6-byte quirk
+    else MarkRestoreRange(0x413383, sizeof(kRoutineOff));   // 6-byte quirk
 }
 
 } // namespace
@@ -510,19 +636,50 @@ bool Legacy64Initialize() {
         memcpy(state.expected, state.original, kRanges[i].length);
         state.active = true;
     }
-    // Upstream Init() stores the detected engine version at 0x48B000 (4 for
-    // 6.4).  The store is deferred to the first apply so initialization never
-    // writes game bytes; the byte is journaled like every other range.
+    // Upstream Init() also stored the engine version at 0x48B000.  That byte is
+    // no longer written: this base hands 0x48B000 to a routine as a string
+    // buffer (0x481623), so it is not a version flag.
     gQiLayoutSupported = DetectQiLayout();
     gLegacyInitialized = true;
     return true;
 }
 
+void Legacy64SetStageOperands(uintptr_t speed, uintptr_t sleep, uintptr_t deadline,
+    uintptr_t phase) {
+    gStageOperands.speed = speed;
+    gStageOperands.sleep = sleep;
+    gStageOperands.deadline = deadline;
+    gStageOperands.phase = phase;
+    gStageOperands.valid = speed && sleep && deadline && phase;
+}
+
+void Legacy64ClearStageOperands() {
+    gStageOperands = StageOperands();
+}
+
 bool Legacy64StageAvailable() {
     if (!LegacyEnabled()) return false;
-    const int code = RangeFor(0x4750DB);
+    const int code = RangeFor(kStageCodeAddress);
     const int values = RangeFor(0x475200);
-    return code >= 0 && values >= 0 && gStates[code].active && gStates[values].active;
+    return code >= 0 && values >= 0 && gStates[code].active && gStates[values].active &&
+        StageBuildable();
+}
+
+bool LegacySwitchRequested(const Settings& settings) {
+    // optCheck[4] is the native ctrl/shift switch (written through the
+    // input-modifier site) and optCheck[6] is unused; counting either one made
+    // the legacy module run - and rewrite the engine's option array - on every
+    // settings commit, including a plain 超级加速 toggle.
+    if (settings.optEdit[1] != 50 ||
+        (CompiledEngineProfile() == EngineProfileId::Ccz64 && settings.optEdit[0] != 100)) return true;
+    for (int i = 0; i < 19; ++i) {
+        if (i == 4 || i == 6 || i == 8) continue;
+        if (settings.optCheck[i]) return true;
+    }
+    for (bool value : settings.rouCheck) {
+        if (value) return true;
+    }
+    return false;
 }
 
 void Legacy64Restore() {
@@ -560,7 +717,7 @@ bool Legacy64ApplyStage(const Settings& settings) {
         return false;
     }
     Begin();
-    MarkStage(settings);
+    if (!MarkStage(settings)) return false;
     return Commit();
 }
 
@@ -585,7 +742,7 @@ bool Legacy64ApplyAll(const Settings& settings) {
         return false;
     }
     Begin();
-    if (settings.phaseEnabled) MarkStage(settings);
+    if (settings.phaseEnabled && !MarkStage(settings)) return false;
     MarkOptimize(settings);
     MarkRoutine(settings);
     return Commit();
@@ -610,8 +767,8 @@ bool Legacy64ReadEngineOptDefaults(int& healthBar, int& merit) {
     BYTE value = 0;
     if (CompiledEngineProfile() != EngineProfileId::Ccz64) return false;
     if (!EngineReadRange(0x43EC50, &value, 1)) return false;
-    healthBar = (value - 1) / 5 * 2;
-    if (healthBar >= 100) healthBar = 100;
+    // Invert floor(percent * 2 / 5) + 1 with upward rounding.
+    healthBar = value >= 41 ? 100 : value <= 1 ? 1 : ((value - 1) * 5 + 1) / 2;
     if (!EngineReadRange(0x44D52F, &value, 1)) return false;
     merit = value;
     return true;

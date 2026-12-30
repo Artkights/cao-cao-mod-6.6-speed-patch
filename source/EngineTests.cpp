@@ -4,7 +4,8 @@
 
 #include "Features.h"
 
-int EngineTestTimerABI(bool usesThis, uintptr_t stage, uintptr_t deadline, uintptr_t context, bool fallback);
+int EngineTestTimerABI(bool usesThis, uintptr_t stage, uintptr_t deadline, uintptr_t context, bool fallback, int ownedPhase = -1, BYTE scene = 3);
+int EngineTestLastDelay();
 int EngineTestSuperWaitABI(bool usesThis, uintptr_t stage, uintptr_t context, uintptr_t caller,
     bool enabled, bool known, int& polls);
 int EngineTestSuperCaller(uintptr_t caller);
@@ -148,6 +149,20 @@ int main() {
     Check(EngineTestTimerABI(false, reinterpret_cast<uintptr_t>(&CdeclStage),
         reinterpret_cast<uintptr_t>(&CdeclDeadline), 0, false) == 1 && timerDeadlineCalls == 2,
         "6.6 phase deadline polling keeps its original cdecl ABI");
+    bool guarded = true;
+    for (int scene = 2; scene <= 3; ++scene) {
+        for (int raw = 0; raw <= 255; ++raw) {
+            const bool native = scene != 3 || raw > 3;
+            const int beforeDeadline = timerDeadlineCalls, beforeStage = timerStageCalls;
+            const int result = EngineTestTimerABI(true, reinterpret_cast<uintptr_t>(&ThisStage),
+                reinterpret_cast<uintptr_t>(&ThisDeadline), timerContext, false, raw, static_cast<BYTE>(scene));
+            guarded &= result == (native ? timerValue : 1) && timerObserved == timerContext &&
+                timerStageCalls == beforeStage + (native ? 1 : 0) &&
+                timerDeadlineCalls == beforeDeadline + (native ? 0 : 1) &&
+                EngineTestLastDelay() == (native ? -1 : raw == 0 ? 10 : raw == 1 ? 30 : 12);
+        }
+    }
+    Check(guarded, "6.4 live bridge checks all 256 phase bytes in battle and outside, including ECX and deadline");
     int polls = 0;
     timerStageCalls = 0;
     Check(EngineTestSuperWaitABI(true, reinterpret_cast<uintptr_t>(&ThisWaitStage), timerContext,
@@ -174,6 +189,17 @@ int main() {
     }
     Check(pacing, "native shared-counter pacing matches 6.6 for values 0..50");
 
+    bool exhaustive = true;
+    for (int value = 0; value <= 255; ++value) {
+        for (int seed = 0; seed <= 255; ++seed) {
+            int next = seed;
+            const int tick = (seed >= 50 ? 0 : seed) + 1;
+            const int expected = value > 50 ? value - 50 : (tick < value ? 1 : 0);
+            exhaustive &= StageDelay(value, next) == expected &&
+                next == (value > 50 ? seed : tick % 50);
+        }
+    }
+    Check(exhaustive, "all 65536 pacing inputs preserve fixed delays and recover invalid counters");
     int counter = 49;
     Check(StageDelay(50, counter) == 0 && counter == 0 &&
         StageDelay(50, counter) == 1 && counter == 1,

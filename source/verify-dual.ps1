@@ -25,6 +25,9 @@ $fixture220 = if ($GameRoot220) { [IO.Path]::GetFullPath($GameRoot220) } else { 
 $fixtureYanyun = if ($GameRootYanyun) { [IO.Path]::GetFullPath($GameRootYanyun) } else { Join-Path $workspace '基底\燕云异闻录26关版本2026.12.1' }
 $runtime220 = if ($RuntimeImage220) { [IO.Path]::GetFullPath($RuntimeImage220) } else { Join-Path $workspace '验证\加速功能修复-20261024\2.2.0-runtime\pid6152-mainimage.rva.bin' }
 $exe64 = Join-Path $fixture64 'Ekd5.exe'
+if (!$GameRoot65 -and !(Test-Path -LiteralPath (Join-Path $fixture65 'Ekd5.exe'))) {
+    $fixture65 = Join-Path $fixture65 '加强版6.5未加密版'
+}
 $exe65 = Join-Path $fixture65 'Ekd5.exe'
 $exe66 = Join-Path $fixture66 'Ekd5.exe'
 $originalAudio = if ($OriginalAudio) { [IO.Path]::GetFullPath($OriginalAudio) }
@@ -113,7 +116,7 @@ $testRoot = Join-Path $buildRoot '66'
 Invoke-Check 'InstallerResources' (Join-Path $testRoot 'InstallerTests.exe') @($installer,(Join-Path $testRoot 'Koeicda.dll'),(Join-Path $testRoot 'GearNtKe.dll'),$originalAudio,(Join-Path $buildRoot '65\Koeicda.dll'),(Join-Path $buildRoot '64\Koeicda.dll'))
 Invoke-Check 'InstallerTransactions' (Join-Path $testRoot 'InstallerProfileTests.exe') @($installer,$exe64,$exe65,$exe66,$originalAudio,(Join-Path $OutputDirectory 'transaction-fixtures'))
 $script:results | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $OutputDirectory 'results.json') -Encoding utf8
-$required = @('66-NoExtensionSaveTransactions-Nobuna15','66-NoExtensionSaveTransactions-Nobuna12',
+$required = @('64-EngineTests','65-EngineTests','66-EngineTests','66-NoExtensionSaveTransactions-Nobuna15','66-NoExtensionSaveTransactions-Nobuna12',
     '66-VerifiedExtensionSaveTransactions','65-Protected220Profile','65-Protected220RuntimeResources',
     '64-SaveEnhancerTests','65-SaveEnhancerTests','66-SaveEnhancerTests',
     '64-SaveTransactionsTests','65-SaveTransactionsTests','66-SaveTransactionsTests',
@@ -140,6 +143,6 @@ foreach ($contract in $required) {
 $versionMatch = [regex]::Match((Get-Content -LiteralPath (Join-Path $sourceRoot 'Version.h') -Raw),
     '#define\s+XIAOAN_VERSION_STRING\s+"([^"]+)"')
 if (!$versionMatch.Success) { throw 'Unable to read package version for validation evidence.' }
-@{PackageVersion=$versionMatch.Groups[1].Value;Validation='OfflineOnly';GameAcceptance='UserPending';Required=$required;Passed=$true} | ConvertTo-Json -Depth 4 |
+@{InstallerSHA256=(Get-FileHash -LiteralPath $installer -Algorithm SHA256).Hash;PackageVersion=$versionMatch.Groups[1].Value;Validation='OfflineOnly';GameAcceptance='UserPending';Required=$required;Passed=$true} | ConvertTo-Json -Depth 4 |
     Set-Content -LiteralPath (Join-Path $OutputDirectory 'required-contracts.json') -Encoding utf8
 Write-Output "All $($script:results.Count) test groups passed. Evidence: $OutputDirectory"

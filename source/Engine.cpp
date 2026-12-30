@@ -118,7 +118,7 @@ bool gSuperR = false;
 bool gSuperS = false;
 bool gPhaseInstalled = false;
 // True while at least one 6.4 legacy switch is active, so the last apply that
-// turns everything off still writes the native bytes back.
+// turns everything off still rolls the touched bytes back to their baseline.
 bool gLegacyApplied = false;
 thread_local volatile LONG gSuperBusy = 0;
 thread_local bool gSuperScheduled = false;
@@ -518,14 +518,6 @@ int NativeStageCall(uintptr_t context) {
     return CallTimerFunction(gLayout.nativeStage, context);
 }
 
-static int LegacyStageDelay(int value, int& counter) {
-    if (value > 50) return value - 50;
-    ++counter;
-    const int delay = counter < value ? 1 : 0;
-    if (counter >= 50) counter -= 50;
-    return delay;
-}
-
 void (*gRuntimeLog)(const wchar_t*, const std::wstring&) = nullptr;
 std::atomic<unsigned> gPhaseTraceBits[8] = {};
 std::atomic<unsigned> gPhaseSettingsBits = 0;
@@ -599,32 +591,29 @@ int __cdecl LegacyPhaseHelper(uintptr_t context) {
     TracePhaseOnce(rawPhase, phase);
     if (phase < 0) return NativeStageCall(context);
 
+    WORD speed = 0;
+    if (!ReadBytes(gLayout.speed, &speed, sizeof(speed))) return NativeStageCall(context);
     if (gLayout.phaseOwnedByPatch) {
         AcquireSRWLockExclusive(&gPhaseLock);
         if (!gPhase.enabled) {
             ReleaseSRWLockExclusive(&gPhaseLock);
             return NativeStageCall(context);
         }
-        const int selected = gPhase.flags[phase] ? gPhase.values[phase] : 50;
-        const int delay = LegacyStageDelay(selected, gPhase.counters[phase]);
+        const int selected = gPhase.flags[phase] ? gPhase.values[phase] : 80;
+        const int delay = StageDelay(selected, gPhase.counters[phase]);
         ReleaseSRWLockExclusive(&gPhaseLock);
         reinterpret_cast<void (__stdcall*)(DWORD)>(At(gLayout.sleep))(static_cast<DWORD>(delay));
-        // Proxy-owned 6.4 pacing replaces the native deadline path. Calling
-        // it here would mix two timers and duplicate a frame wait.
+        if ((speed & 0xFF) == 0 && gLayout.deadline)
+            CallTimerFunction(gLayout.deadline, context);
         return 1;
     }
-    WORD speed = 0;
     if (!ReadBytes(gLayout.phaseTable + phase, &value, sizeof(value)) ||
-        !ReadBytes(gLayout.speed, &speed, sizeof(speed)) ||
         !ReadBytes(gLayout.phaseCounter, &counter, sizeof(counter))) return NativeStageCall(context);
 
-    int delay = 0;
-    if (value > 50) {
-        delay = static_cast<int>(value) - 50;
-    } else {
-        ++counter;
-        delay = counter < value ? 1 : 0;
-        if (counter >= 50) counter = static_cast<BYTE>(counter - 50);
+    int next = counter;
+    const int delay = StageDelay(value, next);
+    if (next != counter) {
+        counter = static_cast<BYTE>(next);
         bool wroteCounter = false;
         __try {
             *At(gLayout.phaseCounter) = counter;
@@ -1184,6 +1173,7 @@ bool EngineTestSuperCampAllowed(BYTE camp) {
 
 int StageDelay(int value, int& counter) {
     if (value > 50) return value - 50;
+    if (counter < 0 || counter >= 50) counter = 0;
     ++counter;
     const int delay = counter < value ? 1 : 0;
     if (counter >= 50) counter -= 50;
@@ -1230,10 +1220,8 @@ bool ApplyEngineState(const Settings& settings) {
         reinterpret_cast<uintptr_t>(At(gSites[kNativeRouteSite].address))))
         nativeRouteInstalled = true;
     bool superSInstalled = false;
-    // 6.4 keeps the phase/timer state upstream-style: injected code at
-    // 0x4750DB plus the value table, never the proxy's gPhase counters.
     bool phaseUnavailable = settings.phaseEnabled &&
-        !(is64 ? Legacy64StageAvailable() : gPhaseDataAvailable);
+        (!gPhaseDataAvailable || (is64 && !gLayout.deadline));
     const bool dialogReady = gSites[SiteDialog].available &&
         (is64 || ((!gLayout.dialog3Applicable || gSites[SiteDialog3].available) &&
             gSites[SiteDialogDisplay].available));
@@ -1304,21 +1292,7 @@ bool ApplyEngineState(const Settings& settings) {
     }
     bool phaseInstalled = false;
     if (settings.phaseEnabled && gSites[SiteWaitCall].available) {
-        if (is64) {
-            if (!Legacy64StageAvailable()) {
-                phaseUnavailable = true;
-                SetErrorIfEmpty(L"阶段加速旧版兼容范围无法定位，已停用阶段加速。");
-            } else {
-                // Upstream rewrites only the call displacement at 0x42C4E9 and
-                // leaves the E8 opcode and the check/jump tail untouched.
-                const uintptr_t redirect = 0x4750DB - (gSites[SiteWaitCall].address + 5);
-                desired[SiteWaitCall][0] = 0xE8;
-                for (int byte = 0; byte < 4; ++byte)
-                    desired[SiteWaitCall][1 + byte] =
-                        static_cast<BYTE>((redirect >> (8 * byte)) & 0xFF);
-                phaseInstalled = true;
-            }
-        } else if (gPhaseDataAvailable) {
+        if (!phaseUnavailable) {
             if (!PhaseCallBytes(desired[SiteWaitCall],
                 reinterpret_cast<uintptr_t>(At(gSites[SiteWaitCall].address)))) {
                 phaseUnavailable = true;
@@ -1334,29 +1308,15 @@ bool ApplyEngineState(const Settings& settings) {
         if (!is64 || settings.shiftKey)
             desired[SiteInputModifier][0] = settings.shiftKey ? 0x10 : 0x11;
     }
-    // 6.4 legacy compatibility: stage values/code plus the 19+2+13 upstream
-    // switches, applied as one transaction ahead of the acceleration sites so
-    // the injected code exists before the call is redirected.  With every
-    // legacy switch off the module is only run once more to write the native
-    // bytes back, which keeps "all off" byte-identical to the untouched engine.
-    const bool is65or66 = gLayout.profile == EngineProfileId::Ccz65 ||
-        gLayout.profile == EngineProfileId::Ccz66;
-    bool anyOptRou = false;
-    for (bool value : settings.optCheck) anyOptRou = anyOptRou || value;
-    for (bool value : settings.rouCheck) anyOptRou = anyOptRou || value;
-    // 6.4 also owns the stage code; 6.5/6.6 hand the phase to the engine sites.
-    const bool anyLegacySwitch = is64 ? (anyOptRou || settings.phaseEnabled) : anyOptRou;
-    if (is64 && (anyLegacySwitch || gLegacyApplied)) {
-        const bool applied = Legacy64ApplyAll(settings);
-        if (applied) gLegacyApplied = anyLegacySwitch;
-        // A skipped range or a relocated 集气 layout is a non-fatal warning:
-        // the message surfaces once without discarding the applied settings.
-        if (!gError[0] && Legacy64Error()[0]) SetError(Legacy64Error());
-    } else if (is65or66 && (anyOptRou || gLegacyApplied)) {
-        const bool applied = LegacySwitchesApply(settings);
-        if (applied) gLegacyApplied = anyOptRou;
-        if (!gError[0] && LegacySwitchesError()[0]) SetError(LegacySwitchesError());
-    }
+    // All generations use the guarded phase bridge. Never let the old
+    // switch writer install a second, unbounded phase lookup on 6.4.
+    const bool anyLegacySwitch = LegacySwitchRequested(settings);
+    const bool updateLegacy = anyLegacySwitch || gLegacyApplied;
+    auto undoLegacy = [&]() {
+        if (!updateLegacy) return;
+        if (is64) Legacy64UndoLastApply();
+        else LegacySwitchesUndoLastApply();
+    };
 
     BYTE oldPhase[4] = {};
     BYTE newPhase[4] = {};
@@ -1377,6 +1337,14 @@ bool ApplyEngineState(const Settings& settings) {
         } else memcpy(newPhase, gPhaseOriginal, sizeof(newPhase));
     }
     const bool phaseChanged = nativePhaseData && memcmp(oldPhase, newPhase, sizeof(newPhase)) != 0;
+    if (updateLegacy) {
+        Settings switches = settings;
+        switches.phaseEnabled = false;
+        const bool applied = is64 ? Legacy64ApplyAll(switches) : LegacySwitchesApply(switches);
+        const wchar_t* warning = is64 ? Legacy64Error() : LegacySwitchesError();
+        if (warning[0]) SetErrorIfEmpty(warning);
+        if (!applied) return false;
+    }
     BYTE oldNativeState = 0;
     BYTE oldNativeBusy = 0;
     const BYTE busy = 1;
@@ -1384,11 +1352,13 @@ bool ApplyEngineState(const Settings& settings) {
         (!ReadBytes(gLayout.nativeSuperState, &oldNativeState, 1) ||
          !ReadBytes(gLayout.nativeSuperBusy, &oldNativeBusy, 1) ||
          !WriteMemory(gLayout.nativeSuperBusy, &busy, 1))) {
+        undoLegacy();
         SetError(L"无法锁定 原生超级加速状态，本次设置未生效。");
         return false;
     }
     if (phaseChanged && !WriteMemory(gLayout.phaseTable, newPhase, sizeof(newPhase))) {
         if (gNativeDataAvailable) WriteMemory(gLayout.nativeSuperBusy, &oldNativeBusy, 1);
+        undoLegacy();
         SetError(L"阶段参数写入失败，已回滚本次设置。");
         return false;
     }
@@ -1397,8 +1367,7 @@ bool ApplyEngineState(const Settings& settings) {
     for (size_t i = 0; i < kSiteCount; ++i) memcpy(previous[i], gSites[i].current, gSites[i].length);
     if (!ApplyBytes(desired)) {
         // Keep the legacy switch ranges in step with the site rollback.
-        if (is64) Legacy64UndoLastApply();
-        else if (is65or66) LegacySwitchesUndoLastApply();
+        undoLegacy();
         if (phaseChanged && WriteMemory(gLayout.phaseTable, oldPhase, sizeof(oldPhase)))
             JournalExpected(gPhaseJournal, oldPhase);
         if (gNativeDataAvailable && WriteMemory(gLayout.nativeSuperBusy, &oldNativeBusy, 1))
@@ -1411,8 +1380,7 @@ bool ApplyEngineState(const Settings& settings) {
         if (!WriteMemory(gLayout.nativeSuperState, &state, 1) ||
             !WriteMemory(gLayout.nativeSuperBusy, &unlocked, 1)) {
             ApplyBytes(previous);
-            if (is64) Legacy64UndoLastApply();
-            else if (is65or66) LegacySwitchesUndoLastApply();
+            undoLegacy();
             if (phaseChanged && WriteMemory(gLayout.phaseTable, oldPhase, sizeof(oldPhase)))
                 JournalExpected(gPhaseJournal, oldPhase);
             if (WriteMemory(gLayout.nativeSuperState, &oldNativeState, 1))
@@ -1425,6 +1393,7 @@ bool ApplyEngineState(const Settings& settings) {
         JournalExpected(gNativeStateJournal, &state);
         JournalExpected(gNativeBusyJournal, &unlocked);
     }
+    gLegacyApplied = anyLegacySwitch;
     if (nativePhaseData) memcpy(gPhaseCurrent, newPhase, 3);
     if (!nativeRouteInstalled && (gLayout.capabilities & CapabilityNativeSuper))
         SetErrorIfEmpty(L"原生 Z 键入口接管失败；已停用原生快捷键兜底，其它可用功能保持不变。");
@@ -1556,7 +1525,7 @@ bool EngineTestInitializeVersionImage(uintptr_t virtualBase, EngineProfileId pro
 }
 bool EngineTestOwnedPhaseState(int phase, int& value, int& counter) {
     if (!gLayout.phaseOwnedByPatch || !gPhaseInstalled || !gPhase.enabled || phase < 0 || phase >= 3) return false;
-    value = gPhase.flags[phase] ? gPhase.values[phase] : 50;
+    value = gPhase.flags[phase] ? gPhase.values[phase] : 80;
     counter = gPhase.counters[phase];
     return true;
 }
@@ -1581,9 +1550,13 @@ void EngineTestSuperCallbacks(ULONGLONG (WINAPI* clock)(), void (WINAPI* sleep)(
 }
 // Exercise the actual assembly bridge with functions that require an ECX
 // context. This catches an ABI regression that offline byte tests cannot.
-void WINAPI EngineTestNoSleep(DWORD) {}
+int gTestDelay = -1;
+void WINAPI EngineTestNoSleep(DWORD delay) { gTestDelay = static_cast<int>(delay); }
+int EngineTestLastDelay() { return gTestDelay; }
 int EngineTestTimerABI(bool usesThis, uintptr_t stage, uintptr_t deadline, uintptr_t context,
-    bool nativeFallback) {
+    bool nativeFallback, int ownedPhase, BYTE scene) {
+    const PhaseState savedPhase = gPhase;
+    gTestDelay = -1;
     const EngineLayout savedLayout = gLayout;
     const uintptr_t savedBase = gGameBase;
     const bool savedInstalled = gPhaseInstalled;
@@ -1595,6 +1568,13 @@ int EngineTestTimerABI(bool usesThis, uintptr_t stage, uintptr_t deadline, uintp
     gGameBase = kPreferredBase;
     gTestDirectPointers = true;
     gLayout = EngineLayout();
+    if (ownedPhase >= 0) {
+        gLayout.profile = EngineProfileId::Ccz64;
+        gLayout.phaseOwnedByPatch = true;
+        phase = static_cast<BYTE>(ownedPhase);
+        gLayout.sceneState = reinterpret_cast<uintptr_t>(&scene);
+        gPhase = {true, {true, false, true}, {60,61,62}, {}};
+    }
     gLayout.stageUsesThis = usesThis;
     gLayout.nativeStage = stage;
     gLayout.deadline = deadline;
@@ -1613,6 +1593,7 @@ int EngineTestTimerABI(bool usesThis, uintptr_t stage, uintptr_t deadline, uintp
     }
     gLayout = savedLayout;
     gGameBase = savedBase;
+    gPhase = savedPhase;
     gPhaseInstalled = savedInstalled;
     gPhaseDataAvailable = savedAvailable;
     gTestDirectPointers = savedDirectPointers;

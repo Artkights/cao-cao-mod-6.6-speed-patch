@@ -47,7 +47,6 @@ const SwitchSite kSitesCommon[] = {
     {kOptBase + 1,  SiteMode::Value, 0x501A75, 1, 1, nullptr, 0, true},   // 省略攻击动作（原生开关 l-跳过战斗过程）
     {kOptBase + 2,  SiteMode::Bytes, 0x43C9A2, 21, 0, kNop21, 0, false},  // buff 固定三回合
     {kOptBase + 7,  SiteMode::Bytes, 0x44E602, 15, 0, kTurnNoticeOn, 0, false},
-    {kOptBase + 8,  SiteMode::Value, 0x44E603, 1, 1, nullptr, 0, false},
     {kOptBase + 11, SiteMode::Bytes, 0x419796, 28, 0, kNop28, 0, false},  // 仓管不语
     // 常规设置：槽 1..7、9..11 与旧补丁一一对应（1 = 显示/开启）
     {kRouBase + 1,  SiteMode::Value, 0x501A66, 1, 1, nullptr, 0, false},
@@ -75,7 +74,6 @@ const SwitchSite kSites65Extra[] = {
     {kOptBase + 9,  SiteMode::JumpRel32, 0x415C2C, 8, 0, nullptr, 0x423C4E, true},
     {kOptBase + 10, SiteMode::Bytes, 0x43D7ED, 15, 0, kStoreOn, 0, false},
     {kOptBase + 10, SiteMode::Bytes, 0x459300, sizeof(kStoreCode), 0, kStoreCode, 0, true},
-    {kOptBase + 10, SiteMode::Value, 0x459341, 1, 0x43, nullptr, 0, false},
 };
 
 // 6.6 only: 浮动伤害的函数被重编译，立即数 6A 07 在 0x412CA0 → 0x412CA1。
@@ -164,7 +162,13 @@ bool DesiredBytes(const SwitchSite& site, const Settings& settings, BYTE* desire
         return true;
     }
     if (site.mode == SiteMode::Bytes) {
-        if (enabled) memcpy(desired, site.onBytes, *length);
+        if (enabled) {
+            memcpy(desired, site.onBytes, *length);
+            // Compose embedded operands before comparing live bytes. Separate
+            // pending writes would alternate between two values on reapply.
+            if (site.onBytes == kTurnNoticeOn && settings.optCheck[8]) desired[1] = 1;
+            if (site.onBytes == kStoreCode) desired[0x41] = 0x43;
+        }
         return true;
     }
     if (site.mode == SiteMode::JumpRel32) {
@@ -248,6 +252,7 @@ bool LegacySwitchesApply(const Settings& settings) {
         const SwitchSite& site = sites[item.index];
         SiteState& state = gStates[item.index];
         if (!EngineReadRange(site.address, state.previous, item.length)) {
+            LegacySwitchesUndoLastApply();
             SetError(L"旧版兼容范围读取失败，本次设置未写入。");
             gFailed = true;
             return false;

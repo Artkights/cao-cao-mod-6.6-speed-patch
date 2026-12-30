@@ -1,3 +1,5 @@
+#include "Legacy64.h"
+#include "LegacySwitches.h"
 #include "EngineLayout.h"
 #include "Features.h"
 #include "PeImage.h"
@@ -290,23 +292,25 @@ int wmain(int argc, wchar_t** argv) {
             ownedSettings.phase[2] = 62;
             int value = -1, counter = -1;
             const bool ownedApplied = ApplyEngineState(ownedSettings);
-            const BYTE phaseCall[5] = {0xE8,0xEE,0x8B,0x04,0x00};
             Check(ownedApplied && !EngineError()[0] &&
                 EngineTestOwnedPhaseState(1, value, counter) && value == 61 &&
-                memcmp(image.data() + waitOffset, phaseCall, sizeof(phaseCall)) == 0 &&
+                image[waitOffset] == 0xE8 && memcmp(image.data()+waitOffset, waitOriginal, 5) != 0 &&
                 image[waitOffset + 5] == waitOriginal[5] &&
-                image[0x4750DB - 0x400000] == 0x55 &&
-                image[0x475200 - 0x400000] == 60 && image[0x475204 - 0x400000] == 61 &&
-                image[0x475208 - 0x400000] == 62,
-                "6.4 phase acceleration redirects the wait call and injects the upstream pacing code");
+                memcmp(image.data()+0x750DB, original.data()+0x750DB, 115) == 0 &&
+                memcmp(image.data()+0x75200, original.data()+0x75200, 16) == 0,
+                "6.4 guarded bridge leaves legacy code, table and counter untouched");
             ownedSettings.phaseFlags[1] = false;
             Check(ApplyEngineState(ownedSettings) &&
-                image[0x475200 - 0x400000] == 60 && image[0x475204 - 0x400000] == 80 &&
-                image[0x475208 - 0x400000] == 62,
-                "6.4 excluded phase writes the fixed 80 pacing value");
+                EngineTestOwnedPhaseState(1, value, counter) && value == 80,
+                "6.4 excluded phase keeps the fixed 80 pacing value");
             RestoreEngine();
             Check(image == original && !EngineTestOwnedPhaseState(1, value, counter),
-                "6.4 phase uninstall restores every byte including the injected code");
+                "6.4 phase uninstall restores every byte including the wait call");
+            ownedSettings.optCheck[0] = true;
+            Legacy64TestFailWrite(0);
+            Check(!ApplyEngineState(ownedSettings) && image == original,
+                "6.4 legacy failure prevents committing the phase bridge");
+            Legacy64TestFailWrite(-1);
             EngineTestFailWrite(0);
             Check(!ApplyEngineState(ownedSettings) && image == original,
                 "6.4 acceleration write failure rolls the legacy ranges back too");
@@ -332,6 +336,21 @@ int wmain(int argc, wchar_t** argv) {
         const bool initialized = EngineTestInitializeImage(base);
         Check(initialized, "initialize real mapped base without its original hash");
         if (!initialized) continue;
+        Settings mixed;
+        mixed.phaseEnabled = true;
+        mixed.optEdit[1] = 20;
+        LegacySwitchesTestFailWrite(0);
+        Check(!ApplyEngineState(mixed) && image == original,
+            "legacy failure prevents phase, busy and acceleration changes");
+        LegacySwitchesTestFailWrite(-1);
+        EngineTestFailWrite(0);
+        Check(!ApplyEngineState(mixed) && image == original,
+            "site failure rolls back merit-only and phase changes together");
+        EngineTestFailWrite(-1);
+        Check(ApplyEngineState(mixed) && image[0x4D52F] == 20,
+            "merit-only option commits on retry");
+        RestoreEngine();
+        Check(image == original, "mixed retry restores the whole image");
         Settings settings;
         settings.superEnabled = true;
         for (bool& flag : settings.superFlags) flag = false;

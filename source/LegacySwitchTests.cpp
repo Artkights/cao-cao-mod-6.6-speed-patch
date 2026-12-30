@@ -130,6 +130,29 @@ int wmain(int argc, wchar_t** argv) {
             "restore keeps the drifted buff call displacement");
     }
 
+    {
+        Settings notice;
+        notice.optCheck[8] = true;
+        Check(LegacySwitchesApply(notice) && image == baseline,
+            "dependent notice flag alone leaves the native instruction intact");
+        notice.optCheck[7] = true;
+        notice.optCheck[10] = compiled == EngineProfileId::Ccz65;
+        Check(LegacySwitchesApply(notice) && ByteAt(image, 0x44E603) == 1 &&
+            (!notice.optCheck[10] || ByteAt(image, 0x459341) == 0x43),
+            "embedded notice and store operands are composed with their parent blocks");
+        const auto active = image;
+        LegacySwitchesTestFailWrite(-1);
+        Check(LegacySwitchesApply(notice) && image == active && LegacySwitchesTestWriteCount() == 0,
+            "repeated save preserves embedded operands without writing");
+        notice.optCheck[8] = false;
+        Check(LegacySwitchesApply(notice) && ByteAt(image, 0x44E603) == 0 &&
+            LegacySwitchesApply(notice) && ByteAt(image, 0x44E603) == 0,
+            "notice result stays zero through repeated saves");
+        Check(LegacySwitchesApply(Settings()) && image == baseline &&
+            LegacySwitchesApply(notice) && LegacySwitchesApply(Settings()) && image == baseline,
+            "two enable-disable cycles restore the complete image");
+    }
+
     // Floating damage: 6.5 already ships it disabled, 6.6 uses 0x412CA1.
     {
         Settings settings;
