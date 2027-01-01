@@ -115,6 +115,31 @@ void CheckVersionSelection(const wchar_t* source, EngineProfileId expected, bool
         "fixed version selects explicit fallback ABI without claiming automatic verification");
     const std::wstring originalHash = selected.exeSha256;
     const auto original = raw;
+    if (!protectedFixture) {
+        EngineDetection baseline, changed;
+        Check(DetectEngineProfile(root, baseline, error), "verify unmodified disk layout");
+        Nt(raw)->FileHeader.TimeDateStamp ^= 1;
+        raw.push_back(0xA5);
+        Check(write() && DetectEngineProfile(root, changed, error) &&
+            changed.profile == expected && changed.exeSha256 != originalHash &&
+            changed.planReport == baseline.planReport &&
+            !AllowInstalledVersionTemplate(true, originalHash, changed.exeSha256) &&
+            !AllowInstalledVersionTemplate(true, L"", changed.exeSha256) &&
+            AllowInstalledVersionTemplate(true, originalHash, originalHash) &&
+            !AllowInstalledVersionTemplate(false, originalHash, originalHash),
+            "metadata and overlay edits retain strict layout without inheriting template consent");
+        raw = original;
+        std::vector<BYTE> mapped;
+        DWORD base = 0;
+        EngineLayout layout;
+        if (Load(source, mapped, base) && ResolveEngineLayout(mapped.data(), layout, base) &&
+            layout.plan.sites[0].rawFileOffset < raw.size()) {
+            raw[layout.plan.sites[0].rawFileOffset] ^= 0xff;
+            Check(write() && !DetectEngineProfile(root, changed, error),
+                "single-byte critical site edit fails automatic disk validation");
+        } else Check(false, "locate critical site in fixture");
+        raw = original;
+    }
     auto nt = Nt(raw);
     const auto resource = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_RESOURCE];
     const auto sections = IMAGE_FIRST_SECTION(nt);

@@ -5,9 +5,9 @@
 $ErrorActionPreference = 'Stop'
 $sourceRoot = $PSScriptRoot
 # The repository is kept beside the three local game fixtures under the
-# versioned project directory.  Two parent hops from source resolve to that
+# versioned project directory.  Three parent hops from source resolve to that
 # project directory, which contains the default fixture paths.
-$workspace = [IO.Path]::GetFullPath((Join-Path $sourceRoot '..\..'))
+$workspace = [IO.Path]::GetFullPath((Join-Path $sourceRoot '..\..\..'))
 $buildRoot = if ($BuildDirectory) { [IO.Path]::GetFullPath($BuildDirectory) } else { Join-Path $sourceRoot 'build' }
 if (!$OutputDirectory) {
     $projectRoot = Split-Path (Split-Path $sourceRoot -Parent) -Parent
@@ -127,7 +127,7 @@ $required = @('64-EngineTests','65-EngineTests','66-EngineTests','66-NoExtension
     '65-Protected220Guide-S_00.eex','65-Protected220Guide-S_01.eex',
     '65-Protected220Guide-S_11.eex','65-Protected220Guide-S_58.eex',
     '64-PeImageTests','65-PeImageTests','66-PeImageTests',
-    '64-LayoutTests','65-LayoutTests','66-LayoutTests',
+    '64-LayoutTests','65-LayoutTests','66-LayoutTests','64-EngineProfileTests','65-EngineProfileTests','66-EngineProfileTests',
     '64-Legacy64Tests','65-Legacy64Tests','66-Legacy64Tests',
     '64-LegacySwitchTests','65-LegacySwitchTests','66-LegacySwitchTests',
     '64-ProtectedRuntimeTests','65-ProtectedRuntimeTests','66-ProtectedRuntimeTests',

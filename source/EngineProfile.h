@@ -2,6 +2,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <cwchar>
 #include <string>
 
 enum class EngineProfileId : unsigned { Unknown = 0, Ccz64 = 64, Ccz65 = 65, Ccz66 = 66 };
@@ -27,6 +28,13 @@ struct EngineDetection {
     bool packedContainer = false;
     EnginePlanStatus planStatus = EnginePlanStatus::Unresolved;
 };
+
+// A changed executable must pass the full live layout resolver at both
+// startup and engine initialization. Never reuse an old template consent.
+inline bool AllowInstalledVersionTemplate(bool versionFallback, const std::wstring& installedHash,
+    const std::wstring& currentHash) {
+    return versionFallback && !installedHash.empty() && !_wcsicmp(installedHash.c_str(), currentHash.c_str());
+}
 
 inline EngineProfileId CompiledEngineProfile() {
 #ifdef CCZ_ENGINE64

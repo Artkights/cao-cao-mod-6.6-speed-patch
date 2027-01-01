@@ -1204,33 +1204,39 @@ DWORD InitializeWorker() {
         DetectVersionEngineProfile(gDirectory, diskDetection, error, CompiledEngineProfile()) :
         DetectEngineProfile(gDirectory, diskDetection, error);
     std::wstring planHash;
-    if (!diskKnown || diskDetection.profile != CompiledEngineProfile() ||
-        (hasManifest && !installedManifest.executableSha256.empty() &&
-            _wcsicmp(installedManifest.executableSha256.c_str(), diskDetection.exeSha256.c_str())) ||
-        (hasManifest && !versionFallback && !installedManifest.planSha256.empty() &&
-            (!XiaoAnInstall::Sha256File(PatchPrivatePath(gDirectory, CompiledEngineProfile()) +
-                L"\\engine-plan.txt", planHash, error) ||
-             _wcsicmp(installedManifest.planSha256.c_str(), planHash.c_str())))) {
+    const bool checkPlan = hasManifest && !versionFallback && !installedManifest.planSha256.empty();
+    std::wstring planError;
+    const bool planRead = checkPlan && XiaoAnInstall::Sha256File(
+        PatchPrivatePath(gDirectory, CompiledEngineProfile()) + L"\\engine-plan.txt", planHash, planError);
+    const bool planMatches = planRead && !_wcsicmp(installedManifest.planSha256.c_str(), planHash.c_str());
+    if (!diskKnown || diskDetection.profile != CompiledEngineProfile() || (checkPlan && !planMatches)) {
+        if (checkPlan && !planMatches) error += L" 安装计划校验失败。" + planError;
         RecordRuntimeStartup(L"disk-identity-failed", error);
         RejectScenarioCapture();
         {
             std::wstring detail(L"profile=");
             detail += diskDetection.profile == CompiledEngineProfile() ? L"match" : L"mismatch";
             detail += L" exeSha256=";
-            detail += (!hasManifest || installedManifest.executableSha256.empty() ||
-                _wcsicmp(installedManifest.executableSha256.c_str(), diskDetection.exeSha256.c_str()) == 0) ?
-                L"ok" : L"diff";
+            detail += !hasManifest || installedManifest.executableSha256.empty() ? L"n/a" :
+                diskDetection.exeSha256.empty() ? L"unknown" :
+                _wcsicmp(installedManifest.executableSha256.c_str(), diskDetection.exeSha256.c_str()) ? L"diff" : L"ok";
             detail += L" planSha256=";
-            detail += (hasManifest && !versionFallback && !installedManifest.planSha256.empty() &&
-                _wcsicmp(installedManifest.planSha256.c_str(), planHash.c_str()) != 0) ? L"diff" : L"ok";
+            detail += !checkPlan ? L"n/a" : !planRead ? L"unreadable" : planMatches ? L"ok" : L"diff";
             detail += L" error=";
             detail += error;
             detail += L"；已停用可选功能，需运行安装器重新检测。";
             NotifySilent(L"disk-identity-rejected", detail);
         }
         UpdateCompatibilityStatus(false, diskDetection, 0, 0,
-            L"主程序、载荷或安装计划与清单不一致，已停用可选功能。");
+            L"主程序布局、引擎版本或安装计划未通过验证，已停用可选功能。");
         return 0;
+    }
+    const bool allowTemplate = AllowInstalledVersionTemplate(versionFallback,
+        installedManifest.executableSha256, diskDetection.exeSha256);
+    if (hasManifest && (installedManifest.executableSha256.empty() ||
+        _wcsicmp(installedManifest.executableSha256.c_str(), diskDetection.exeSha256.c_str()))) {
+        RecordRuntimeStartup(L"exe-changed-revalidate",
+            L"主程序指纹已变化或缺失，重新验证运行时调用布局，禁止按旧版本模板写入。");
     }
     const bool packed = diskDetection.packedContainer || diskDetection.requiresRuntimeValidation;
     const bool runtimeRequired = packed || versionFallback;
@@ -1239,7 +1245,7 @@ DWORD InitializeWorker() {
     RuntimeNativeImportPlan imports;
     unsigned readyFeatures = 0;
     size_t imageSize = 0;
-    if (!ResolveStableRuntime(CompiledEngineProfile(), versionFallback, gRequestedFeatures,
+    if (!ResolveStableRuntime(CompiledEngineProfile(), allowTemplate, gRequestedFeatures,
         detection, imports, readyFeatures, imageSize, error) ||
         !CommitNativeRuntimePlan(imports, imageSize, error)) {
         detection.container = diskDetection.container;
@@ -1302,7 +1308,7 @@ DWORD InitializeWorker() {
     if (HasFeature(XiaoAnInstall::FeatureAccelerator)) {
         SetNativeToggleHandler(&NativeSuperCommand);
         SetRuntimeLog(RecordRuntimeStartup);
-        gCompatible = InitializeEngine(versionFallback);
+        gCompatible = InitializeEngine(allowTemplate);
         RecordRuntimeStartup(gCompatible ? L"engine-ready" : L"engine-failed", EngineError());
         if (!gCompatible) {
             readyFeatures &= ~XiaoAnInstall::FeatureAccelerator;

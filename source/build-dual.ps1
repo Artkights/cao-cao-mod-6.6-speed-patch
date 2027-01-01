@@ -73,7 +73,7 @@ function Invoke-Native([string]$Program, [string[]]$ToolArguments) {
 function Source-Paths([string[]]$Names) {
     @($Names | ForEach-Object { Join-Path $sourceRoot $_ })
 }
-$compilerOptions = @('/nologo','/O2','/W4','/WX','/MT','/EHsc','/utf-8','/std:c++17','/DUNICODE','/D_UNICODE')
+$compilerOptions = @('/nologo','/MP6','/O2','/W4','/WX','/MT','/EHsc','/utf-8','/std:c++17','/DUNICODE','/D_UNICODE')
 $libraries = @('user32.lib','comctl32.lib','gdi32.lib','winmm.lib','shell32.lib','bcrypt.lib','ole32.lib','oleaut32.lib')
 $installSources = @('InstallCommon.cpp','PeImage.cpp','EngineProfile.cpp','EngineLayout.cpp','RPresentationLayout.cpp','SPresentationLayout.cpp')
 $featureSources = @('Guide.cpp','ScenarioScript.cpp','Features.cpp','FeatureUi.cpp','BattleRuntime.cpp','BattleInfo.cpp','SaveEnhancer.cpp','SaveTransactions.cpp','ScenarioLifecycle.cpp','BattleRosterRuntime.cpp','BattleStats.cpp','BattleStatsPersistence.cpp','StatsDiagnostics.cpp','AnimationRuntime.cpp','RPresentation.cpp','SPresentation.cpp','NoticePresentation.cpp','PresentationDiagnostics.cpp')

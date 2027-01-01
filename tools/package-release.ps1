@@ -1,5 +1,5 @@
 param(
-    [string]$Version = '1.7.5',
+    [string]$Version = '1.7.6',
     [Parameter(Mandatory = $true)][string]$BuildDirectory,
     [Parameter(Mandatory = $true)][string]$VerifyDirectory,
     [string]$SmokeReport
@@ -109,7 +109,7 @@ try {
 } finally { Pop-Location }
 $sourceState = if ($modified.Count) { 'LocalModified' } else { 'Clean' }
 $verification = [ordered]@{
-    PhaseCall = 'Guarded bridge for all profiles, independent 6.4 counters'
+    Compatibility = 'Validate live layout on executable drift, reject unknown native target bytes'
     LegacyOptions = 'Composite turn notice and store operands, rollback on failure'
     DeviceValidation = $device
 }
@@ -134,9 +134,9 @@ $manifest = [ordered]@{
 $notesPath = Join-Path $releaseDir '构建说明.txt'
 $notes = @"
 版本：$Version Release（本地最新源码构建）
-6.4 战斗阶段 3 使用敌军速度，异常阶段与已识别的非战斗场景回到原生等待。
-三代共用延时计算，保留 6.4 未选阶段值 80、6.5 和 6.6 未选阶段值 50。
-修复重复保存回合提示和仓库选项时的操作数覆盖，完善数值设置与失败回滚。
+主程序 SHA-256 变化后重新验证关键指令、调用关系及运行时页面。
+6.5、6.6 同时检查原生加速写入目标的实际指令。
+版本回退安装的主程序变化后，必须通过严格运行时检测。
 关闭游戏后运行安装器，选择包含 Ekd5.exe 的游戏目录。保留旧版配置。
 离线回归 $TestsPassed 组通过、$TestsFailed 组失败。$device。
 "@

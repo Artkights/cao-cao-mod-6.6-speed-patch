@@ -1563,6 +1563,15 @@ bool BuildEnginePatchPlan(const BYTE* imageBytes, size_t imageSize, const Engine
             plan.sites[i].byteSource = EngineSiteByteSource::RuntimeOnly;
         }
         const EngineSitePlan& site = plan.sites[i];
+        // Paired native stores identify a destination even if another mod
+        // replaced its code. Validate the destination before accepting it.
+        if (site.required && site.present && (layout.nativeSiteMask & (1u << i)) &&
+            memcmp(site.original, layout.siteOriginal[i], site.length) != 0 &&
+            memcmp(site.original, layout.siteEnabled[i], site.length) != 0) {
+            plan.status = EnginePlanStatus::Rejected;
+            plan.evidence = L"原生加速目标指令与开关两种状态均不匹配，Site." + std::to_wstring(i);
+            return false;
+        }
         if (site.required && (!site.present || (source == EngineAnalysisSource::Disk && site.rawFileOffset == SIZE_MAX) ||
             !image.Executable(site.legacyAddress, site.length))) requiredOkay = false;
     }
